@@ -1,0 +1,95 @@
+# BatteryTray
+
+Mostra na bandeja do Windows a bateria de dispositivos sem fio que usam dongle USB próprio. Um ícone por dispositivo, com a porcentagem desenhada no próprio ícone.
+
+Código aberto (licença MIT): um arquivo C# só, sem dependências, sem internet e sem telemetria. O programa só lê os receptores USB e grava a configuração dele.
+
+## Dispositivos
+
+| Dispositivo | Receptor | Como lê |
+|---|---|---|
+| Headset Corsair Virtuoso RGB | Slipstream `1B1C:0A42` | Protocolo Bragi: GET propriedade `0x0F` (nível ÷10) e `0x10` (1 carregando, 2 descarregando, 3 cheia) no alvo `0x09` |
+| Mouse Redragon Storm Pro M808-KS | Compx `25A7:FA07` | Feature `0x08` `08 04 00… 49` → resposta Input `0x09`, byte 6 = nível 0–10 (×10%), byte 7 = cabo |
+| Teclado Redragon K618 | Bluetooth LE "BT5.0 KB" (modo BT1) | Lê a porcentagem que o próprio Windows guarda (propriedade `{104EA319-…},2` do dispositivo `BTHLE`) |
+
+### Teclado K618: só no modo BT1
+A bateria só aparece com o teclado no modo **BT1 (FN+1)**. Nesse modo ele é Bluetooth LE e informa a bateria pelo serviço padrão (GATT `0x180F`). O Windows lê esse valor sozinho, e é o mesmo número que aparece em Configurações > Bluetooth. O BatteryTray só consulta esse valor e não envia nada ao teclado.
+
+Nos outros modos a bateria não chega ao PC:
+- **BT3**: Bluetooth clássico ("BT3.0 Keyboard"), sem bateria.
+- **2.4G**: receptor `25A7:FA70` (detalhes abaixo).
+- **USB**: cabo.
+
+Fora do BT1, o painel mostra a última leitura feita no BT1, com o horário.
+
+### Por que o modo 2.4G não mostra a bateria
+O receptor `25A7:FA70` não manda a bateria para o PC:
+- Não existe o canal de 17 bytes que o mouse usa.
+- O único canal de comando (feature `0x06`, 8 bytes) só devolve o eco do comando enviado.
+- Nada chega ao PC quando o teclado liga, desliga ou digita.
+
+O software oficial só enxerga o teclado no cabo (FN+5, modo USB `258A:0049`). No modo sem fio, o único indicador é o LED da tecla **M**: verde com bateria boa, piscando com bateria baixa.
+
+**Escuta passiva:** enquanto o BatteryTray roda na bandeja, ele grava em `%APPDATA%\BatteryTray\teclado-log.txt` tudo o que o receptor do teclado mandar pelos canais do fabricante.
+- Só lê: nunca envia nada ao teclado.
+- As teclas que você digita não passam por esses canais e não são registradas.
+- O log fica limitado a 1 MB. Abra pelo menu: **Abrir log do teclado**.
+
+A ideia é descobrir se o teclado avisa o receptor quando a bateria fica baixa (LED do M piscando). Se aparecerem linhas além de "escuta iniciada", esse é o sinal.
+
+Se você descobrir o comando, abra uma *issue* ou um *pull request*.
+
+## Compilar você mesmo
+Não precisa instalar nada: o compilador C# já vem no Windows.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+O script gera o `BatteryTray.exe` e imprime o SHA256 dele, para você conferir com o arquivo que baixou.
+
+| Arquivo | Para que serve |
+|---|---|
+| `BatteryTray.cs` | Todo o programa |
+| `app.manifest` | Diz ao Windows que o programa roda sem pedir administrador |
+| `BatteryTray.ico` / `make-icon.ps1` | Ícone do .exe e o script que o desenha |
+| `build.ps1` | Compila |
+
+## Uso
+- **Clique esquerdo** em um ícone abre um painel com todos os dispositivos.
+- **Clique direito** abre o menu:
+  - atualizar agora
+  - intervalo de leitura (10 s a 5 min)
+  - avisos de bateria baixa em 30, 20 e 10%: um aviso por faixa, nunca enquanto carrega
+  - iniciar com o Windows
+  - abrir o log do teclado
+  - sair
+- `BatteryTray.exe --test` imprime as leituras no console.
+- A configuração fica em `%APPDATA%\BatteryTray\config.txt`.
+
+## O que o programa faz no seu PC
+- Abre os receptores HID listados acima e manda os comandos de leitura de bateria. Nenhum comando grava nada no dispositivo.
+- Para o teclado, só consulta a propriedade de bateria que o Windows já mantém para o dispositivo Bluetooth.
+- Grava `%APPDATA%\BatteryTray\config.txt` e o `teclado-log.txt` da escuta passiva.
+- Grava `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BatteryTray`, mas só quando você marca "Iniciar com o Windows". Desmarcar apaga.
+- Não acessa a internet.
+
+## Alerta de antivírus (falso positivo)
+Alguns antivírus de heurística ou *machine learning* (por exemplo Bkav, Elastic e SecureAge no VirusTotal) podem marcar o `.exe`. Os motivos são:
+- é pequeno, novo e sem assinatura digital, então não tem reputação;
+- fala direto com dispositivos USB;
+- fica escondido na bandeja;
+- pode se registrar para iniciar com o Windows.
+
+Nada disso é malicioso, e o código está todo aqui para conferir. Se preferir, compile você mesmo com o `build.ps1`.
+
+## Limitações
+- O mouse informa a bateria em passos de 10%.
+- Mouse dormindo ou headset desligado aparece como "—", com o motivo, em vez de 0%.
+- Se as leituras falharem, feche o iCUE ou o software da Redragon: eles usam o mesmo canal.
+
+## Créditos
+A interface (ícones na bandeja e painel) foi inspirada no [Wireless-Device-Battery-Monitor](https://github.com/ZGMFX01A/Wireless-Device-Battery-Monitor). Nenhum código foi copiado de lá: os protocolos foram lidos dos próprios dispositivos.
+
+## Licença
+[MIT](LICENSE)

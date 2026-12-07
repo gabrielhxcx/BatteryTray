@@ -1,0 +1,6 @@
+# Binários gerados pelo build.ps1 (publique o .exe só como Release, nunca no código)
+*.exe
+*.pdb
+
+# Cópia pessoal das configurações do software do teclado
+backup-teclado/
