@@ -33,7 +33,7 @@ O software oficial só enxerga o teclado no cabo (FN+5, modo USB `258A:0049`). N
 **Escuta passiva:** enquanto o BatteryTray roda na bandeja, ele grava em `%APPDATA%\BatteryTray\teclado-log.txt` tudo o que o receptor do teclado mandar pelos canais do fabricante.
 - Só lê: nunca envia nada ao teclado.
 - As teclas que você digita não passam por esses canais e não são registradas.
-- O log fica limitado a 1 MB. Abra pelo menu: **Abrir log do teclado**.
+- O log fica limitado a 1 MB.
 
 A ideia é descobrir se o teclado avisa o receptor quando a bateria fica baixa (LED do M piscando). Se aparecerem linhas além de "escuta iniciada", esse é o sinal.
 
@@ -60,14 +60,16 @@ O script gera o `BatteryTray.exe` e imprime o SHA256 dele, para você conferir c
 - **Clique esquerdo** em um ícone abre um painel com todos os dispositivos.
 - **Clique direito** abre o menu:
   - atualizar agora
+  - painel sempre na frente: deixa o painel aberto por cima de todos os programas, sem sumir ao clicar fora; clique de novo para desligar
   - intervalo de leitura (10 s a 5 min)
   - avisos de bateria baixa em 20, 15, 10 e 5%: um aviso por faixa, nunca enquanto carrega
   - falar o aviso em voz alta (ex.: "Mouse com 15% de bateria"), veja [Voz dos avisos](#voz-dos-avisos)
+  - testar a voz do aviso
   - iniciar com o Windows
-  - abrir o log do teclado
   - sair
 - `BatteryTray.exe --test` imprime as leituras no console.
-- `BatteryTray.exe --test-voice` fala um aviso de exemplo para você conferir a voz.
+- `BatteryTray.exe --test-voice` fala a sequência de avisos (20, 15, 10 e 5%) para você conferir a voz.
+- Cada aviso fica registrado em `%APPDATA%\BatteryTray\avisos-log.txt`: a faixa, a leitura e se o áudio tocou.
 - A configuração fica em `%APPDATA%\BatteryTray\config.txt`.
 
 ## Voz dos avisos
@@ -85,7 +87,7 @@ Para outra voz, use `-Voz pt-BR-ThalitaMultilingualNeural` (feminina) ou `-Voz p
 ## O que o programa faz no seu PC
 - Abre os receptores HID listados acima e manda os comandos de leitura de bateria. Nenhum comando grava nada no dispositivo.
 - Para o teclado, só consulta a propriedade de bateria que o Windows já mantém para o dispositivo Bluetooth.
-- Grava `%APPDATA%\BatteryTray\config.txt` e o `teclado-log.txt` da escuta passiva.
+- Grava `%APPDATA%\BatteryTray\config.txt`, o `teclado-log.txt` da escuta passiva e o `avisos-log.txt`.
 - Grava `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BatteryTray`, mas só quando você marca "Iniciar com o Windows". Desmarcar apaga.
 - Não acessa a internet. Só o `gerar-vozes.ps1`, que você roda à parte, usa a internet para gravar os áudios.
 

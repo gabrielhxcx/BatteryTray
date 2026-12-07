@@ -352,6 +352,7 @@ static class Voice {
             queue.Enqueue(new[] { clip, text }); // vários avisos tocam um depois do outro
             if (worker == null) {
                 worker = new Thread(Loop) { IsBackground = true, Name = "Voz" };
+                worker.SetApartmentState(ApartmentState.STA); // o tocador de mp3 (DirectShow) só abre em thread STA
                 worker.Start();
             }
             Monitor.Pulse(queue);
@@ -370,10 +371,13 @@ static class Voice {
     public static void Play(string clip, string text) {
         try {
             string f = Path.Combine(Dir, clip + ".mp3");
-            if (File.Exists(f) && mciSendString("open \"" + f + "\" type mpegvideo alias aviso", null, 0, IntPtr.Zero) == 0) {
-                mciSendString("play aviso wait", null, 0, IntPtr.Zero);
+            if (File.Exists(f)) {
+                mciSendString("close aviso", null, 0, IntPtr.Zero); // fecha um áudio que tenha ficado aberto
+                int open = mciSendString("open \"" + f + "\" type mpegvideo alias aviso", null, 0, IntPtr.Zero);
+                int play = open == 0 ? mciSendString("play aviso wait", null, 0, IntPtr.Zero) : -1;
                 mciSendString("close aviso", null, 0, IntPtr.Zero);
-                return;
+                Log(clip + ": open=" + open + " play=" + play);
+                if (play == 0) return;
             }
             if (synth == null) {
                 synth = new System.Speech.Synthesis.SpeechSynthesizer();
@@ -382,10 +386,33 @@ static class Voice {
                     if (v.Enabled && v.VoiceInfo.Culture.Name.StartsWith("pt", StringComparison.OrdinalIgnoreCase)) { synth.SelectVoice(v.VoiceInfo.Name); break; }
             }
             synth.Speak(text);
-        } catch { }
+            Log(clip + ": falado com a voz do Windows");
+        } catch (Exception ex) { Log(clip + ": erro " + ex.Message); }
     }
     public static void LowBattery(string device, int percent) {
         Say(device.ToLowerInvariant() + "-" + percent, device + " com " + percent + " por cento de bateria");
+    }
+
+    // Registro dos avisos (%APPDATA%\BatteryTray\avisos-log.txt), para conferir quando e por que cada um tocou
+    public static string LogPath {
+        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BatteryTray", "avisos-log.txt"); }
+    }
+    static readonly object logLock = new object();
+    public static void Log(string line) {
+        lock (logLock) {
+            try {
+                Directory.CreateDirectory(Path.GetDirectoryName(LogPath));
+                var fi = new FileInfo(LogPath);
+                if (fi.Exists && fi.Length > 256 * 1024) File.Delete(LogPath);
+                File.AppendAllText(LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + line + Environment.NewLine);
+            } catch { }
+        }
+    }
+    // Para o --test-voice: espera a fila de áudios esvaziar
+    public static void WaitIdle() {
+        Thread.Sleep(300);
+        while (true) { lock (queue) if (queue.Count == 0) break; Thread.Sleep(200); }
+        Thread.Sleep(4000);
     }
 }
 
@@ -393,6 +420,7 @@ class Settings {
     public int Interval = 30;
     public bool Notify = true;
     public bool Speak = true;
+    public bool Pinned; // painel sempre na frente, sem esconder ao clicar fora
     static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BatteryTray"); } }
     static string FilePath { get { return Path.Combine(Dir, "config.txt"); } }
 
@@ -405,12 +433,13 @@ class Settings {
                 if (kv[0] == "interval" && int.TryParse(kv[1], out n) && n >= 5 && n <= 3600) s.Interval = n;
                 if (kv[0] == "notify") s.Notify = kv[1] == "1";
                 if (kv[0] == "speak") s.Speak = kv[1] == "1";
+                if (kv[0] == "pinned") s.Pinned = kv[1] == "1";
             }
         } catch { }
         return s;
     }
     public void Save() {
-        try { Directory.CreateDirectory(Dir); File.WriteAllLines(FilePath, new[] { "interval=" + Interval, "notify=" + (Notify ? "1" : "0"), "speak=" + (Speak ? "1" : "0") }); } catch { }
+        try { Directory.CreateDirectory(Dir); File.WriteAllLines(FilePath, new[] { "interval=" + Interval, "notify=" + (Notify ? "1" : "0"), "speak=" + (Speak ? "1" : "0"), "pinned=" + (Pinned ? "1" : "0") }); } catch { }
     }
 
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -472,13 +501,15 @@ class Flyout : Form {
     public Dictionary<string, Reading> Last;
     public DateTime Updated;
     public bool Busy;
+    public bool Pinned; // fixado: fica na frente de tudo e não some ao clicar em outra janela
     const int RowH = 74, Pad = 16;
 
     public Flyout() {
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true;
         StartPosition = FormStartPosition.Manual; DoubleBuffered = true; KeyPreview = true;
+        Opacity = 0.88; // um pouco transparente
         Font = new Font("Segoe UI", 9f);
-        Deactivate += delegate { Hide(); };
+        Deactivate += delegate { if (!Pinned) Hide(); };
         KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
     }
 
@@ -487,6 +518,23 @@ class Flyout : Form {
         var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
         Left = wa.Right - Width - 12; Top = wa.Bottom - Height - 12;
         Show(); Activate(); Invalidate();
+        KeepOnTop();
+    }
+
+    // Reforça o "sempre na frente": outro programa pode ter se colocado por cima
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    public void KeepOnTop() {
+        if (!Visible) return;
+        const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10;
+        SetWindowPos(Handle, new IntPtr(-1) /* HWND_TOPMOST */, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    }
+
+    // Win+D e "mostrar área de trabalho" não minimizam o painel fixado
+    protected override void WndProc(ref Message m) {
+        const int WM_SYSCOMMAND = 0x0112, SC_MINIMIZE = 0xF020;
+        if (Pinned && m.Msg == WM_SYSCOMMAND && ((int)m.WParam & 0xFFF0) == SC_MINIMIZE) return;
+        base.WndProc(ref m);
+        if (Pinned && WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
     }
 
     protected override void OnPaint(PaintEventArgs e) {
@@ -535,6 +583,7 @@ class TrayApp : ApplicationContext {
     readonly Dictionary<string, int> alerted = new Dictionary<string, int>();
     readonly Settings settings = Settings.Load();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    readonly System.Windows.Forms.Timer pinTimer = new System.Windows.Forms.Timer();
     readonly Flyout fly = new Flyout();
     readonly object hidLock = new object();
     static readonly int[] Thresholds = { 20, 15, 10, 5 };
@@ -543,7 +592,7 @@ class TrayApp : ApplicationContext {
 
     public TrayApp() {
         KeyboardListener.Enabled = true;
-        fly.Readers = readers; fly.Last = last;
+        fly.Readers = readers; fly.Last = last; fly.Pinned = settings.Pinned;
         var h = fly.Handle; // cria o handle para BeginInvoke
 
         foreach (var rd in readers) {
@@ -557,13 +606,25 @@ class TrayApp : ApplicationContext {
         timer.Interval = settings.Interval * 1000;
         timer.Tick += delegate { RefreshNow(); };
         timer.Start();
+        // reforça o "sempre na frente" do painel fixado a cada 2 s
+        pinTimer.Interval = 2000;
+        pinTimer.Tick += delegate { if (fly.Pinned) fly.KeepOnTop(); };
+        pinTimer.Start();
         RefreshNow();
+        if (settings.Pinned) fly.ShowNear(); // fixado: já abre junto com o programa
     }
 
     ContextMenuStrip BuildMenu() {
         var m = new ContextMenuStrip();
         m.Items.Add("Abrir painel", null, delegate { fly.ShowNear(); });
         m.Items.Add("Atualizar agora", null, delegate { RefreshNow(); });
+        var pin = new ToolStripMenuItem("Painel sempre na frente");
+        pin.Click += delegate {
+            settings.Pinned = !settings.Pinned; settings.Save();
+            fly.Pinned = settings.Pinned;
+            if (settings.Pinned) fly.ShowNear(); else fly.Hide();
+        };
+        m.Items.Add(pin);
         m.Items.Add(new ToolStripSeparator());
         var iv = new ToolStripMenuItem("Intervalo de atualização");
         foreach (int sec in Intervals) {
@@ -580,18 +641,14 @@ class TrayApp : ApplicationContext {
         var sp = new ToolStripMenuItem("Falar o aviso em voz alta");
         sp.Click += delegate { settings.Speak = !settings.Speak; settings.Save(); if (settings.Speak) Voice.Say("voz-ligada", "Avisos por voz ligados"); };
         m.Items.Add(sp);
+        m.Items.Add("Testar voz do aviso", null, delegate { Voice.LowBattery("Mouse", 20); }); // toca mesmo com a voz desligada
+
         var sw = new ToolStripMenuItem("Iniciar com o Windows");
         sw.Click += delegate { try { Settings.StartWithWindows = !Settings.StartWithWindows; } catch (Exception ex) { MessageBox.Show(ex.Message, "BatteryTray"); } };
         m.Items.Add(sw);
-        m.Items.Add("Abrir log do teclado", null, delegate {
-            try {
-                if (!File.Exists(KeyboardListener.LogPath)) { MessageBox.Show("O log do teclado ainda não foi criado.", "BatteryTray"); return; }
-                System.Diagnostics.Process.Start("notepad.exe", "\"" + KeyboardListener.LogPath + "\"");
-            } catch (Exception ex) { MessageBox.Show(ex.Message, "BatteryTray"); }
-        });
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add("Sair", null, delegate { ExitThread(); });
-        m.Opening += delegate { nt.Checked = settings.Notify; sp.Checked = settings.Speak; sw.Checked = Settings.StartWithWindows; };
+        m.Opening += delegate { pin.Checked = settings.Pinned; nt.Checked = settings.Notify; sp.Checked = settings.Speak; sw.Checked = Settings.StartWithWindows; };
         return m;
     }
 
@@ -630,11 +687,15 @@ class TrayApp : ApplicationContext {
             SetIcon(rd, ni, r);
             // avisos: uma vez por faixa, nunca carregando; "sem leitura" não dispara
             if (!r.Ok) continue;
-            if (r.Charge == Charge.Charging || r.Charge == Charge.Full || r.Percent > Thresholds[0] + 5) { alerted[rd.Id] = 101; continue; }
+            if (r.Charge == Charge.Charging || r.Charge == Charge.Full || r.Percent > Thresholds[0] + 5) {
+                if (alerted[rd.Id] != 101) Voice.Log(rd.Short + ": avisos zerados (" + r.Percent + "%, " + r.Charge + ")");
+                alerted[rd.Id] = 101; continue;
+            }
             int hit = 101;
             foreach (int t in Thresholds) if (r.Percent <= t) hit = t;
             if (hit < alerted[rd.Id]) {
                 alerted[rd.Id] = hit;
+                Voice.Log(rd.Short + ": aviso da faixa " + hit + "% (leitura " + r.Percent + "%, " + r.Charge + ")");
                 if (settings.Notify) ni.ShowBalloonTip(8000, "Bateria baixa: " + rd.Short, rd.Name + " está com " + r.Percent + "%. Hora de carregar.", hit <= 10 ? ToolTipIcon.Error : ToolTipIcon.Warning);
                 if (settings.Speak) Voice.LowBattery(rd.Short, r.Percent);
             }
@@ -643,7 +704,7 @@ class TrayApp : ApplicationContext {
     }
 
     protected override void ExitThreadCore() {
-        timer.Stop();
+        timer.Stop(); pinTimer.Stop();
         foreach (var ni in icons.Values) { ni.Visible = false; ni.Dispose(); }
         foreach (var h in hicons.Values) Painter.DestroyIcon(h);
         fly.Dispose();
@@ -663,7 +724,9 @@ static class Program {
             return;
         }
         if (args.Length > 0 && args[0] == "--test-voice") {
-            Voice.Play("mouse-20", "Mouse com 20 por cento de bateria");
+            // toca a sequência inteira pela mesma fila que os avisos usam
+            foreach (int p in new[] { 20, 15, 10, 5 }) Voice.LowBattery("Mouse", p);
+            Voice.WaitIdle();
             return;
         }
         bool created;
