@@ -335,9 +335,64 @@ static class KeyboardListener {
 }
 
 // ---------------------------------------------------------------- Configurações
+// Avisos falados. Toca os áudios da pasta "vozes" (voz neural gerada pelo gerar-vozes.ps1);
+// se o áudio não existir, fala com a voz do próprio Windows (de preferência em português, ex.: Microsoft Maria).
+static class Voice {
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+    static extern int mciSendString(string cmd, System.Text.StringBuilder ret, int retLen, IntPtr hwnd);
+
+    static readonly string Dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "vozes");
+    static readonly Queue<string[]> queue = new Queue<string[]>();
+    static Thread worker;
+    static System.Speech.Synthesis.SpeechSynthesizer synth;
+
+    // clip = nome do áudio sem extensão; text = o que falar se o áudio não existir
+    public static void Say(string clip, string text) {
+        lock (queue) {
+            queue.Enqueue(new[] { clip, text }); // vários avisos tocam um depois do outro
+            if (worker == null) {
+                worker = new Thread(Loop) { IsBackground = true, Name = "Voz" };
+                worker.Start();
+            }
+            Monitor.Pulse(queue);
+        }
+    }
+    static void Loop() {
+        while (true) {
+            string[] item;
+            lock (queue) {
+                while (queue.Count == 0) Monitor.Wait(queue);
+                item = queue.Dequeue();
+            }
+            Play(item[0], item[1]);
+        }
+    }
+    public static void Play(string clip, string text) {
+        try {
+            string f = Path.Combine(Dir, clip + ".mp3");
+            if (File.Exists(f) && mciSendString("open \"" + f + "\" type mpegvideo alias aviso", null, 0, IntPtr.Zero) == 0) {
+                mciSendString("play aviso wait", null, 0, IntPtr.Zero);
+                mciSendString("close aviso", null, 0, IntPtr.Zero);
+                return;
+            }
+            if (synth == null) {
+                synth = new System.Speech.Synthesis.SpeechSynthesizer();
+                synth.SetOutputToDefaultAudioDevice();
+                foreach (var v in synth.GetInstalledVoices())
+                    if (v.Enabled && v.VoiceInfo.Culture.Name.StartsWith("pt", StringComparison.OrdinalIgnoreCase)) { synth.SelectVoice(v.VoiceInfo.Name); break; }
+            }
+            synth.Speak(text);
+        } catch { }
+    }
+    public static void LowBattery(string device, int percent) {
+        Say(device.ToLowerInvariant() + "-" + percent, device + " com " + percent + " por cento de bateria");
+    }
+}
+
 class Settings {
     public int Interval = 30;
     public bool Notify = true;
+    public bool Speak = true;
     static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BatteryTray"); } }
     static string FilePath { get { return Path.Combine(Dir, "config.txt"); } }
 
@@ -349,12 +404,13 @@ class Settings {
                 int n;
                 if (kv[0] == "interval" && int.TryParse(kv[1], out n) && n >= 5 && n <= 3600) s.Interval = n;
                 if (kv[0] == "notify") s.Notify = kv[1] == "1";
+                if (kv[0] == "speak") s.Speak = kv[1] == "1";
             }
         } catch { }
         return s;
     }
     public void Save() {
-        try { Directory.CreateDirectory(Dir); File.WriteAllLines(FilePath, new[] { "interval=" + Interval, "notify=" + (Notify ? "1" : "0") }); } catch { }
+        try { Directory.CreateDirectory(Dir); File.WriteAllLines(FilePath, new[] { "interval=" + Interval, "notify=" + (Notify ? "1" : "0"), "speak=" + (Speak ? "1" : "0") }); } catch { }
     }
 
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -481,7 +537,7 @@ class TrayApp : ApplicationContext {
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly Flyout fly = new Flyout();
     readonly object hidLock = new object();
-    static readonly int[] Thresholds = { 30, 20, 10 };
+    static readonly int[] Thresholds = { 20, 15, 10, 5 };
     static readonly int[] Intervals = { 10, 30, 60, 120, 300 };
     bool busy;
 
@@ -518,9 +574,12 @@ class TrayApp : ApplicationContext {
         }
         iv.DropDownOpening += delegate { for (int i = 0; i < Intervals.Length; i++) ((ToolStripMenuItem)iv.DropDownItems[i]).Checked = Intervals[i] == settings.Interval; };
         m.Items.Add(iv);
-        var nt = new ToolStripMenuItem("Avisar com bateria baixa (30/20/10%)");
+        var nt = new ToolStripMenuItem("Avisar com bateria baixa (20/15/10/5%)");
         nt.Click += delegate { settings.Notify = !settings.Notify; settings.Save(); };
         m.Items.Add(nt);
+        var sp = new ToolStripMenuItem("Falar o aviso em voz alta");
+        sp.Click += delegate { settings.Speak = !settings.Speak; settings.Save(); if (settings.Speak) Voice.Say("voz-ligada", "Avisos por voz ligados"); };
+        m.Items.Add(sp);
         var sw = new ToolStripMenuItem("Iniciar com o Windows");
         sw.Click += delegate { try { Settings.StartWithWindows = !Settings.StartWithWindows; } catch (Exception ex) { MessageBox.Show(ex.Message, "BatteryTray"); } };
         m.Items.Add(sw);
@@ -532,7 +591,7 @@ class TrayApp : ApplicationContext {
         });
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add("Sair", null, delegate { ExitThread(); });
-        m.Opening += delegate { nt.Checked = settings.Notify; sw.Checked = Settings.StartWithWindows; };
+        m.Opening += delegate { nt.Checked = settings.Notify; sp.Checked = settings.Speak; sw.Checked = Settings.StartWithWindows; };
         return m;
     }
 
@@ -577,6 +636,7 @@ class TrayApp : ApplicationContext {
             if (hit < alerted[rd.Id]) {
                 alerted[rd.Id] = hit;
                 if (settings.Notify) ni.ShowBalloonTip(8000, "Bateria baixa: " + rd.Short, rd.Name + " está com " + r.Percent + "%. Hora de carregar.", hit <= 10 ? ToolTipIcon.Error : ToolTipIcon.Warning);
+                if (settings.Speak) Voice.LowBattery(rd.Short, r.Percent);
             }
         }
         if (fly.Visible) fly.Invalidate();
@@ -600,6 +660,10 @@ static class Program {
                 try { r = rd.Read(); } catch (Exception ex) { r = new Reading { Status = "Erro: " + ex.Message }; }
                 Console.WriteLine(rd.Name + ": " + (r.Ok ? r.Percent + "% (" + r.Charge + ") " : "") + r.Status);
             }
+            return;
+        }
+        if (args.Length > 0 && args[0] == "--test-voice") {
+            Voice.Play("mouse-20", "Mouse com 20 por cento de bateria");
             return;
         }
         bool created;

@@ -54,25 +54,40 @@ O script gera o `BatteryTray.exe` e imprime o SHA256 dele, para você conferir c
 | `app.manifest` | Diz ao Windows que o programa roda sem pedir administrador |
 | `BatteryTray.ico` / `make-icon.ps1` | Ícone do .exe e o script que o desenha |
 | `build.ps1` | Compila |
+| `gerar-vozes.ps1` | Grava os áudios dos avisos falados |
 
 ## Uso
 - **Clique esquerdo** em um ícone abre um painel com todos os dispositivos.
 - **Clique direito** abre o menu:
   - atualizar agora
   - intervalo de leitura (10 s a 5 min)
-  - avisos de bateria baixa em 30, 20 e 10%: um aviso por faixa, nunca enquanto carrega
+  - avisos de bateria baixa em 20, 15, 10 e 5%: um aviso por faixa, nunca enquanto carrega
+  - falar o aviso em voz alta (ex.: "Mouse com 15% de bateria"), veja [Voz dos avisos](#voz-dos-avisos)
   - iniciar com o Windows
   - abrir o log do teclado
   - sair
 - `BatteryTray.exe --test` imprime as leituras no console.
+- `BatteryTray.exe --test-voice` fala um aviso de exemplo para você conferir a voz.
 - A configuração fica em `%APPDATA%\BatteryTray\config.txt`.
+
+## Voz dos avisos
+O BatteryTray toca os áudios da pasta `vozes`, ao lado do `.exe`. Eles são gravados uma vez com uma voz neural gratuita, por padrão a **Francisca**, a mesma da leitura em voz alta do Edge. Se a pasta não existir, ele fala com a voz do próprio Windows (Microsoft Maria), que soa mais robótica.
+
+Para gerar os áudios, uma vez só (precisa de internet nesse momento):
+
+```powershell
+python -m pip install --user edge-tts
+powershell -ExecutionPolicy Bypass -File gerar-vozes.ps1
+```
+
+Para outra voz, use `-Voz pt-BR-ThalitaMultilingualNeural` (feminina) ou `-Voz pt-BR-AntonioNeural` (masculina). Os áudios não ficam no repositório: cada um gera os seus.
 
 ## O que o programa faz no seu PC
 - Abre os receptores HID listados acima e manda os comandos de leitura de bateria. Nenhum comando grava nada no dispositivo.
 - Para o teclado, só consulta a propriedade de bateria que o Windows já mantém para o dispositivo Bluetooth.
 - Grava `%APPDATA%\BatteryTray\config.txt` e o `teclado-log.txt` da escuta passiva.
 - Grava `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BatteryTray`, mas só quando você marca "Iniciar com o Windows". Desmarcar apaga.
-- Não acessa a internet.
+- Não acessa a internet. Só o `gerar-vozes.ps1`, que você roda à parte, usa a internet para gravar os áudios.
 
 ## Alerta de antivírus (falso positivo)
 Alguns antivírus de heurística ou *machine learning* (por exemplo Bkav, Elastic e SecureAge no VirusTotal) podem marcar o `.exe`. Os motivos são:

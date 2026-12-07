@@ -2,5 +2,8 @@
 *.exe
 *.pdb
 
+# Áudios dos avisos: cada um gera os seus com o gerar-vozes.ps1
+vozes/
+
 # Cópia pessoal das configurações do software do teclado
 backup-teclado/
