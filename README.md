@@ -61,7 +61,8 @@ O script gera o `BatteryTray.exe` e imprime o SHA256 dele, para você conferir c
 | `gerar-vozes.ps1` | Grava os áudios dos avisos falados |
 
 ## Uso
-- **Clique esquerdo** em um ícone abre um painel com todos os dispositivos.
+- **Clique esquerdo** em um ícone abre um painel com os dispositivos conectados.
+- Dispositivo desligado ou desconectado some da bandeja e do painel, e volta sozinho quando reconecta. Se todos estiverem desconectados, fica um ícone só, para o menu continuar acessível.
 - **Clique direito** abre o menu:
   - atualizar agora
   - painel sempre na frente: deixa o painel aberto por cima de todos os programas, sem sumir ao clicar fora; clique de novo para desligar

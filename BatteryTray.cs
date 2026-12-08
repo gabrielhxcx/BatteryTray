@@ -611,13 +611,32 @@ class Flyout : Form {
 
     const int HeadH = 46, TRowH = 104, FootH = 62; // layout do tema terminal
 
-    public void ShowNear() {
-        if (Theme.Current.Terminal) { Width = 380; Height = HeadH + Readers.Count * TRowH + FootH; }
-        else { Width = 320; Height = Pad * 2 + Readers.Count * RowH + 28; }
-        var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+    // Dispositivo desconectado (leitura sem bateria) some do painel até voltar
+    public static bool IsShown(Reading r) { return r == null || r.Ok; }
+    public List<DeviceReader> Visibles() {
+        var l = new List<DeviceReader>();
+        foreach (var rd in Readers) { Reading r; Last.TryGetValue(rd.Id, out r); if (IsShown(r)) l.Add(rd); }
+        return l;
+    }
+
+    void Place(Rectangle wa) {
+        int n = Math.Max(1, Visibles().Count); // sem nenhum: uma linha com o aviso
+        if (Theme.Current.Terminal) { Width = 380; Height = HeadH + n * TRowH + FootH; }
+        else { Width = 320; Height = Pad * 2 + n * RowH + 28; }
         Left = wa.Right - Width - 12; Top = wa.Bottom - Height - 12;
+    }
+
+    public void ShowNear() {
+        Place(Screen.FromPoint(Cursor.Position).WorkingArea);
         Show(); Activate(); Invalidate();
         KeepOnTop();
+    }
+
+    // refaz o tamanho sem roubar o foco (um dispositivo conectou ou desconectou)
+    public void Relayout() {
+        if (!Visible) return;
+        Place(Screen.FromControl(this).WorkingArea);
+        Invalidate();
     }
 
     // Reforça o "sempre na frente": outro programa pode ter se colocado por cima
@@ -676,7 +695,13 @@ class Flyout : Form {
             Glow(g, link, fSmall, a, Width - P - W(g, link, fSmall), 17);
             int y = HeadH;
             g.DrawLine(dash, 1, y, Width - 2, y);
-            foreach (var rd in Readers) {
+            var shown = Visibles();
+            if (shown.Count == 0) {
+                using (var b = new SolidBrush(dim)) g.DrawString("Nenhum dispositivo conectado", fName, b, P, y + 44, StringFormat.GenericTypographic);
+                y += TRowH;
+                g.DrawLine(dash, 1, y, Width - 2, y);
+            }
+            foreach (var rd in shown) {
                 Reading r; Last.TryGetValue(rd.Id, out r);
                 bool ok = r != null && r.Ok;
                 Color c = Painter.LevelColor(r, false);
@@ -728,7 +753,9 @@ class Flyout : Form {
         using (var fSmall = new Font("Segoe UI", 8.5f))
         using (var bFg = new SolidBrush(fg)) using (var bDim = new SolidBrush(dim)) {
             int y = Pad;
-            foreach (var rd in Readers) {
+            var shown = Visibles();
+            if (shown.Count == 0) { g.DrawString("Nenhum dispositivo conectado", fName, bDim, Pad, y + 22); y += RowH; }
+            foreach (var rd in shown) {
                 Reading r; Last.TryGetValue(rd.Id, out r);
                 Color c = Painter.LevelColor(r, light);
                 g.DrawString(rd.Name, fName, bFg, Pad, y);
@@ -766,6 +793,7 @@ class TrayApp : ApplicationContext {
     static readonly int[] Thresholds = { 20, 15, 10, 5 };
     static readonly int[] Intervals = { 10, 30, 60, 120, 300 };
     bool busy;
+    int shownCount = -1;
 
     public TrayApp() {
         KeyboardListener.Enabled = true;
@@ -883,6 +911,7 @@ class TrayApp : ApplicationContext {
             NotifyIcon ni;
             if (!icons.TryGetValue(rd.Id, out ni)) continue;
             SetIcon(rd, ni, r);
+            ni.Visible = Flyout.IsShown(r); // desconectado: o ícone some até voltar
             // avisos: uma vez por faixa, nunca carregando; "sem leitura" não dispara
             if (!r.Ok) continue;
             if (r.Charge == Charge.Charging || r.Charge == Charge.Full || r.Percent > Thresholds[0] + 5) {
@@ -898,7 +927,19 @@ class TrayApp : ApplicationContext {
                 if (settings.Speak) Voice.LowBattery(rd.Short, r.Percent);
             }
         }
-        if (fly.Visible) fly.Invalidate();
+        // todos desconectados: mantém um ícone para o menu continuar acessível
+        bool any = false;
+        foreach (var ni in icons.Values) if (ni.Visible) any = true;
+        if (!any) foreach (var rd in readers) {
+            NotifyIcon ni;
+            if (!icons.TryGetValue(rd.Id, out ni)) continue;
+            ni.Text = "Nenhum dispositivo conectado";
+            ni.Visible = true;
+            break;
+        }
+        int count = fly.Visibles().Count;
+        if (count != shownCount) { shownCount = count; fly.Relayout(); }
+        else if (fly.Visible) fly.Invalidate();
     }
 
     protected override void ExitThreadCore() {
