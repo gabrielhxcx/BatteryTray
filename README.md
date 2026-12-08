@@ -1,6 +1,6 @@
 # BatteryTray
 
-Mostra na bandeja do Windows a bateria de dispositivos sem fio que usam dongle USB próprio. Um ícone por dispositivo, com a porcentagem desenhada no próprio ícone.
+Mostra na bandeja do Windows a bateria de dispositivos sem fio (dongle USB próprio ou Bluetooth). Um ícone por dispositivo, com a porcentagem desenhada no próprio ícone.
 
 Código aberto (licença MIT): um arquivo C# só, sem dependências, sem internet e sem telemetria. O programa só lê os receptores USB e grava a configuração dele.
 
@@ -11,6 +11,7 @@ Código aberto (licença MIT): um arquivo C# só, sem dependências, sem interne
 | Headset Corsair Virtuoso RGB | Slipstream `1B1C:0A42` | Protocolo Bragi: GET propriedade `0x0F` (nível ÷10) e `0x10` (1 carregando, 2 descarregando, 3 cheia) no alvo `0x09` |
 | Mouse Redragon Storm Pro M808-KS | Compx `25A7:FA07` | Feature `0x08` `08 04 00… 49` → resposta Input `0x09`, byte 6 = nível 0–10 (×10%), byte 7 = cabo |
 | Teclado Redragon K618 | Bluetooth LE "BT5.0 KB" (modo BT1) | Lê a porcentagem que o próprio Windows guarda (propriedade `{104EA319-…},2` do dispositivo `BTHLE`) |
+| Controle PS4 DualShock 4 | Bluetooth ou cabo (`054C:05C4` / `054C:09CC`) | Só escuta o relatório que o controle já manda: Bluetooth `0x11` byte 32, cabo `0x01` byte 30 (nível em 4 bits, bit `0x10` = cabo) |
 
 ### Teclado K618: só no modo BT1
 A bateria só aparece com o teclado no modo **BT1 (FN+1)**. Nesse modo ele é Bluetooth LE e informa a bateria pelo serviço padrão (GATT `0x180F`). O Windows lê esse valor sozinho, e é o mesmo número que aparece em Configurações > Bluetooth. O BatteryTray só consulta esse valor e não envia nada ao teclado.
@@ -39,6 +40,9 @@ A ideia é descobrir se o teclado avisa o receptor quando a bateria fica baixa (
 
 Se você descobrir o comando, abra uma *issue* ou um *pull request*.
 
+### Controle PS4: precisa do relatório completo
+Pelo Bluetooth, o controle começa mandando um relatório curto (`0x01`), sem a bateria. O relatório completo (`0x11`) só aparece depois que algum programa o pede, como Steam, DS4Windows ou um jogo. O BatteryTray não faz esse pedido: trocar o formato pode atrapalhar jogos que esperam o relatório curto. Se o painel mostrar "Conectado, sem dado de bateria", abra o Steam ou o DS4Windows uma vez com o controle ligado.
+
 ## Compilar você mesmo
 Não precisa instalar nada: o compilador C# já vem no Windows.
 
@@ -65,6 +69,7 @@ O script gera o `BatteryTray.exe` e imprime o SHA256 dele, para você conferir c
   - avisos de bateria baixa em 20, 15, 10 e 5%: um aviso por faixa, nunca enquanto carrega
   - falar o aviso em voz alta (ex.: "Mouse com 15% de bateria"), veja [Voz dos avisos](#voz-dos-avisos)
   - testar a voz do aviso
+  - tema: Clássico (segue o claro/escuro do Windows) ou Terminal em verde, azul, vermelho, cinza, branco ou roxo
   - iniciar com o Windows
   - sair
 - `BatteryTray.exe --test` imprime as leituras no console.
@@ -82,7 +87,7 @@ python -m pip install --user edge-tts
 powershell -ExecutionPolicy Bypass -File gerar-vozes.ps1
 ```
 
-Para outra voz, use `-Voz pt-BR-ThalitaMultilingualNeural` (feminina) ou `-Voz pt-BR-AntonioNeural` (masculina). Os áudios não ficam no repositório: cada um gera os seus.
+O script só grava os áudios que ainda não existem. Para outra voz, use `-Voz pt-BR-ThalitaMultilingualNeural` (feminina) ou `-Voz pt-BR-AntonioNeural` (masculina), junto com `-Refazer`. Os áudios não ficam no repositório: cada um gera os seus.
 
 ## O que o programa faz no seu PC
 - Abre os receptores HID listados acima e manda os comandos de leitura de bateria. Nenhum comando grava nada no dispositivo.
@@ -102,6 +107,7 @@ Nada disso é malicioso, e o código está todo aqui para conferir. Se preferir,
 
 ## Limitações
 - O mouse informa a bateria em passos de 10%.
+- O controle PS4 informa a bateria em 8 passos (12,5%) fora do cabo e em passos de 10% carregando.
 - Mouse dormindo ou headset desligado aparece como "—", com o motivo, em vez de 0%.
 - Se as leituras falharem, feche o iCUE ou o software da Redragon: eles usam o mesmo canal.
 

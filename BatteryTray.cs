@@ -200,6 +200,53 @@ class CompxMouseReader : DeviceReader {
     }
 }
 
+// Controle DualShock 4 (054C:05C4 e 054C:09CC), por Bluetooth ou cabo. Só escuta os relatórios que o controle
+// já manda: nada é enviado a ele. A bateria vem no byte 30 (cabo, relatório 0x01) ou 32 (Bluetooth, relatório 0x11):
+// nível 0-8 na bateria (escala do DS4Windows), 0-11 no cabo, bit 0x10 = cabo conectado.
+class DualShockReader : DeviceReader {
+    public DualShockReader() { Id = "ds4"; Name = "Controle PS4 DualShock 4"; Short = "Controle"; }
+
+    public override Reading Read() {
+        Hid.Dev dev = null;
+        foreach (var d in Hid.Enumerate("054c")) {
+            string lp = d.Path.ToLowerInvariant();
+            if (d.UsagePage == 1 && d.Usage == 5 && (lp.Contains("pid&05c4") || lp.Contains("pid_05c4") || lp.Contains("pid&09cc") || lp.Contains("pid_09cc"))) { dev = d; break; }
+        }
+        if (dev == null) return new Reading { Status = "Controle desligado ou não emparelhado" };
+
+        SafeFileHandle h;
+        try { h = Hid.Open(dev.Path, false); } catch { return new Reading { Present = true, Status = "Não foi possível abrir o controle" }; }
+        try {
+            int bat = -1; bool reduced = false;
+            var t = new Thread(() => {
+                var b = new byte[Math.Max(64, (int)dev.InLen)]; int n;
+                try {
+                    for (int k = 0; k < 8 && Hid.ReadFile(h, b, b.Length, out n, IntPtr.Zero); k++) {
+                        if (b[0] == 0x11 && n > 32) { bat = b[32]; break; }
+                        if (b[0] == 0x01 && n >= 64 && dev.InLen == 64) { bat = b[30]; break; }
+                        if (b[0] == 0x01) reduced = true;
+                    }
+                } catch { }
+            });
+            t.IsBackground = true; t.Start();
+            if (!t.Join(1500)) { Hid.CancelIoEx(h, IntPtr.Zero); t.Join(300); }
+            if (bat < 0) return new Reading { Present = true, Status = reduced ? "Conectado, sem dado de bateria" : "Controle desligado" };
+
+            int lvl = bat & 0x0F; bool cable = (bat & 0x10) != 0;
+            var r = new Reading { Present = true, Ok = true };
+            if (cable) {
+                r.Charge = lvl >= 11 ? Charge.Full : Charge.Charging;
+                r.Percent = lvl >= 11 ? 100 : Math.Min(100, lvl * 10);
+            } else {
+                r.Charge = Charge.Discharging;
+                r.Percent = Math.Min(100, (lvl * 100 + 4) / 8);
+            }
+            r.Status = r.Charge == Charge.Charging ? "Carregando" : r.Charge == Charge.Full ? "Carga completa" : dev.InLen == 64 ? "Conectado (cabo)" : "Conectado (Bluetooth)";
+            return r;
+        } finally { h.Close(); }
+    }
+}
+
 // Bateria de dispositivos Bluetooth LE: o Windows lê o Battery Service (GATT 0x180F) sozinho e guarda
 // a porcentagem como propriedade do nó BTHLE\DEV_xxxx. Aqui só lemos essa propriedade: nada é enviado ao dispositivo.
 static class BleBattery {
@@ -421,6 +468,7 @@ class Settings {
     public bool Notify = true;
     public bool Speak = true;
     public bool Pinned; // painel sempre na frente, sem esconder ao clicar fora
+    public string Theme = "classico"; // ver class Theme
     static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BatteryTray"); } }
     static string FilePath { get { return Path.Combine(Dir, "config.txt"); } }
 
@@ -434,12 +482,13 @@ class Settings {
                 if (kv[0] == "notify") s.Notify = kv[1] == "1";
                 if (kv[0] == "speak") s.Speak = kv[1] == "1";
                 if (kv[0] == "pinned") s.Pinned = kv[1] == "1";
+                if (kv[0] == "theme") s.Theme = kv[1].Trim();
             }
         } catch { }
         return s;
     }
     public void Save() {
-        try { Directory.CreateDirectory(Dir); File.WriteAllLines(FilePath, new[] { "interval=" + Interval, "notify=" + (Notify ? "1" : "0"), "speak=" + (Speak ? "1" : "0"), "pinned=" + (Pinned ? "1" : "0") }); } catch { }
+        try { Directory.CreateDirectory(Dir); File.WriteAllLines(FilePath, new[] { "interval=" + Interval, "notify=" + (Notify ? "1" : "0"), "speak=" + (Speak ? "1" : "0"), "pinned=" + (Pinned ? "1" : "0"), "theme=" + Theme }); } catch { }
     }
 
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -460,11 +509,58 @@ class Settings {
     }
 }
 
+// ---------------------------------------------------------------- Temas
+// "classico" segue o claro/escuro do Windows; os outros são o visual de terminal, mudando só a cor.
+class Theme {
+    public readonly string Key, Label;
+    public readonly Color Accent, Accent2; // cor principal e a de destaque (ex.: "// áudio")
+    Theme(string k, string l, Color a, Color a2) { Key = k; Label = l; Accent = a; Accent2 = a2; }
+
+    public static readonly Theme[] All = {
+        new Theme("classico", "Clássico (Windows)", Color.Empty, Color.Empty),
+        new Theme("verde",    "Terminal verde",    Color.FromArgb(57, 255, 136),  Color.FromArgb(0, 200, 255)),
+        new Theme("azul",     "Terminal azul",     Color.FromArgb(70, 170, 255),  Color.FromArgb(150, 235, 255)),
+        new Theme("vermelho", "Terminal vermelho", Color.FromArgb(255, 72, 72),   Color.FromArgb(255, 170, 90)),
+        new Theme("cinza",    "Terminal cinza",    Color.FromArgb(178, 184, 190), Color.FromArgb(240, 240, 240)),
+        new Theme("branco",   "Terminal branco",   Color.FromArgb(242, 242, 242), Color.FromArgb(150, 200, 255)),
+        new Theme("roxo",     "Terminal roxo",     Color.FromArgb(185, 115, 255), Color.FromArgb(255, 125, 220)),
+    };
+    public static Theme Current = All[0];
+    public bool Terminal { get { return Key != "classico"; } }
+    // bateria baixa: vermelho, ou âmbar no tema vermelho para não confundir
+    public Color Low { get { return Key == "vermelho" ? Color.FromArgb(255, 190, 0) : Color.FromArgb(255, 70, 70); } }
+
+    public static Theme Find(string key) {
+        foreach (var t in All) if (t.Key == key) return t;
+        return All[0];
+    }
+    public static Color Mix(Color a, Color b, double t) {
+        return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+    }
+    static string mono;
+    public static string Mono {
+        get {
+            if (mono == null) {
+                mono = "Consolas";
+                using (var fc = new InstalledFontCollection())
+                    foreach (var f in fc.Families) if (f.Name == "Cascadia Mono") { mono = f.Name; break; }
+            }
+            return mono;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- Cores / ícones
 static class Painter {
     [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
 
     public static Color LevelColor(Reading r, bool light) {
+        var t = Theme.Current;
+        if (t.Terminal) {
+            if (r == null || !r.Ok) return Theme.Mix(Color.Black, t.Accent, 0.5);
+            if (r.Percent <= 20 && r.Charge != Charge.Charging && r.Charge != Charge.Full) return t.Low;
+            return t.Accent;
+        }
         if (r == null || !r.Ok) return Color.FromArgb(140, 140, 140);
         if (r.Charge == Charge.Charging || r.Charge == Charge.Full) return Color.FromArgb(0, 170, 255);
         if (r.Percent <= 20) return Color.FromArgb(235, 64, 52);
@@ -513,8 +609,11 @@ class Flyout : Form {
         KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
     }
 
+    const int HeadH = 46, TRowH = 104, FootH = 62; // layout do tema terminal
+
     public void ShowNear() {
-        Width = 320; Height = Pad * 2 + Readers.Count * RowH + 28;
+        if (Theme.Current.Terminal) { Width = 380; Height = HeadH + Readers.Count * TRowH + FootH; }
+        else { Width = 320; Height = Pad * 2 + Readers.Count * RowH + 28; }
         var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
         Left = wa.Right - Width - 12; Top = wa.Bottom - Height - 12;
         Show(); Activate(); Invalidate();
@@ -538,6 +637,84 @@ class Flyout : Form {
     }
 
     protected override void OnPaint(PaintEventArgs e) {
+        if (Theme.Current.Terminal) PaintTerminal(e.Graphics, Theme.Current); else PaintClassic(e);
+    }
+
+    static readonly Dictionary<string, string> Tags = new Dictionary<string, string> { { "corsair", "áudio" }, { "mouse", "ponteiro" }, { "ds4", "jogo" } };
+
+    // texto com um leve brilho de monitor antigo
+    static void Glow(Graphics g, string s, Font f, Color c, float x, float y) {
+        var sf = StringFormat.GenericTypographic;
+        using (var gb = new SolidBrush(Color.FromArgb(45, c))) {
+            g.DrawString(s, f, gb, x - 1, y, sf); g.DrawString(s, f, gb, x + 1, y, sf);
+            g.DrawString(s, f, gb, x, y - 1, sf); g.DrawString(s, f, gb, x, y + 1, sf);
+        }
+        using (var b = new SolidBrush(c)) g.DrawString(s, f, b, x, y, sf);
+    }
+    static float W(Graphics g, string s, Font f) { return g.MeasureString(s, f, PointF.Empty, StringFormat.GenericTypographic).Width; }
+
+    void PaintTerminal(Graphics g, Theme t) {
+        Color a = t.Accent;
+        Color bg = Theme.Mix(Color.FromArgb(6, 8, 8), a, 0.035);
+        Color text = Theme.Mix(Color.White, a, 0.15);
+        Color dim = Theme.Mix(bg, a, 0.5);
+        Color line = Theme.Mix(bg, a, 0.28);
+        Color track = Theme.Mix(bg, a, 0.1);
+        g.Clear(bg);
+        g.SmoothingMode = SmoothingMode.None; g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        using (var pen = new Pen(Theme.Mix(bg, a, 0.45))) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        string m = Theme.Mono;
+        using (var fHead = new Font(m, 10f, FontStyle.Bold))
+        using (var fName = new Font(m, 10.5f, FontStyle.Bold))
+        using (var fBig = new Font(m, 24f, FontStyle.Bold))
+        using (var fPct = new Font(m, 12f, FontStyle.Bold))
+        using (var fSmall = new Font(m, 9f))
+        using (var dash = new Pen(line) { DashPattern = new float[] { 3, 3 } }) {
+            int P = 18;
+            Glow(g, ">_ BT_BATTERY.SYS", fHead, a, P, 16);
+            string link = Busy ? "● LENDO…" : "● LINK ATIVO";
+            Glow(g, link, fSmall, a, Width - P - W(g, link, fSmall), 17);
+            int y = HeadH;
+            g.DrawLine(dash, 1, y, Width - 2, y);
+            foreach (var rd in Readers) {
+                Reading r; Last.TryGetValue(rd.Id, out r);
+                bool ok = r != null && r.Ok;
+                Color c = Painter.LevelColor(r, false);
+                using (var b = new SolidBrush(text)) g.DrawString(rd.Name, fName, b, P, y + 26, StringFormat.GenericTypographic);
+                // porcentagem grande com o "%" pequeno ao lado
+                string num = ok ? r.Percent.ToString() : "--";
+                float wp = W(g, "%", fPct), wn = W(g, num, fBig);
+                float x = Width - P - wp - wn;
+                Glow(g, num, fBig, c, x, y + 14);
+                Glow(g, "%", fPct, c, x + wn + 1, y + 30);
+                // status e etiqueta
+                string status = r == null ? "Lendo…" : r.Status;
+                using (var b = new SolidBrush(dim)) g.DrawString(status, fSmall, b, P, y + 52, StringFormat.GenericTypographic);
+                string tag; if (ok && Tags.TryGetValue(rd.Id, out tag))
+                    using (var b = new SolidBrush(t.Accent2)) g.DrawString(" // " + tag, fSmall, b, P + W(g, status, fSmall), y + 52, StringFormat.GenericTypographic);
+                // barra em blocos
+                int bx = P, bw = Width - P * 2, by = y + 76, bh = 13;
+                using (var tb = new SolidBrush(track)) g.FillRectangle(tb, bx, by, bw, bh);
+                using (var tp = new Pen(Theme.Mix(bg, a, 0.22))) g.DrawRectangle(tp, bx, by, bw, bh);
+                const int seg = 6, gap = 2;
+                int n = (bw - 4) / (seg + gap);
+                int lit = ok ? (int)Math.Round(n * r.Percent / 100.0) : 0;
+                using (var sb = new SolidBrush(c))
+                    for (int i = 0; i < lit; i++) g.FillRectangle(sb, bx + 3 + i * (seg + gap), by + 3, seg, bh - 5);
+                y += TRowH;
+                g.DrawLine(dash, 1, y, Width - 2, y);
+            }
+            string when = Busy ? "atualizando…" : (Updated == DateTime.MinValue ? "--:--:--" : Updated.ToString("HH:mm:ss"));
+            string pre = "Atualizado às ";
+            using (var b = new SolidBrush(dim)) {
+                g.DrawString(pre, fSmall, b, P, y + 14, StringFormat.GenericTypographic);
+                g.DrawString("botão direito no ícone = opções", fSmall, b, P, y + 36, StringFormat.GenericTypographic);
+            }
+            using (var b = new SolidBrush(text)) g.DrawString(when, fSmall, b, P + W(g, pre + "x", fSmall) - W(g, "x", fSmall), y + 14, StringFormat.GenericTypographic);
+        }
+    }
+
+    void PaintClassic(PaintEventArgs e) {
         bool light = Settings.LightTheme;
         Color bg = light ? Color.FromArgb(243, 243, 243) : Color.FromArgb(32, 32, 32);
         Color fg = light ? Color.FromArgb(20, 20, 20) : Color.FromArgb(240, 240, 240);
@@ -576,7 +753,7 @@ class Flyout : Form {
 
 // ---------------------------------------------------------------- Aplicativo
 class TrayApp : ApplicationContext {
-    readonly List<DeviceReader> readers = new List<DeviceReader> { new CorsairReader(), new CompxMouseReader(), new KeyboardReader() };
+    readonly List<DeviceReader> readers = new List<DeviceReader> { new CorsairReader(), new CompxMouseReader(), new KeyboardReader(), new DualShockReader() };
     readonly Dictionary<string, NotifyIcon> icons = new Dictionary<string, NotifyIcon>();
     readonly Dictionary<string, IntPtr> hicons = new Dictionary<string, IntPtr>();
     readonly Dictionary<string, Reading> last = new Dictionary<string, Reading>();
@@ -592,6 +769,7 @@ class TrayApp : ApplicationContext {
 
     public TrayApp() {
         KeyboardListener.Enabled = true;
+        Theme.Current = Theme.Find(settings.Theme);
         fly.Readers = readers; fly.Last = last; fly.Pinned = settings.Pinned;
         var h = fly.Handle; // cria o handle para BeginInvoke
 
@@ -625,6 +803,15 @@ class TrayApp : ApplicationContext {
             if (settings.Pinned) fly.ShowNear(); else fly.Hide();
         };
         m.Items.Add(pin);
+        var th = new ToolStripMenuItem("Tema");
+        foreach (var t in Theme.All) {
+            var tt = t;
+            var it = new ToolStripMenuItem(t.Label);
+            it.Click += delegate { settings.Theme = tt.Key; settings.Save(); ApplyTheme(); };
+            th.DropDownItems.Add(it);
+        }
+        th.DropDownOpening += delegate { for (int i = 0; i < Theme.All.Length; i++) ((ToolStripMenuItem)th.DropDownItems[i]).Checked = Theme.All[i] == Theme.Current; };
+        m.Items.Add(th);
         m.Items.Add(new ToolStripSeparator());
         var iv = new ToolStripMenuItem("Intervalo de atualização");
         foreach (int sec in Intervals) {
@@ -650,6 +837,17 @@ class TrayApp : ApplicationContext {
         m.Items.Add("Sair", null, delegate { ExitThread(); });
         m.Opening += delegate { pin.Checked = settings.Pinned; nt.Checked = settings.Notify; sp.Checked = settings.Speak; sw.Checked = Settings.StartWithWindows; };
         return m;
+    }
+
+    void ApplyTheme() {
+        Theme.Current = Theme.Find(settings.Theme);
+        foreach (var rd in readers) {
+            NotifyIcon ni; Reading r;
+            if (!icons.TryGetValue(rd.Id, out ni)) continue;
+            last.TryGetValue(rd.Id, out r);
+            SetIcon(rd, ni, r);
+        }
+        if (fly.Visible) fly.ShowNear(); // refaz o tamanho do painel
     }
 
     void SetIcon(DeviceReader rd, NotifyIcon ni, Reading r) {
@@ -716,7 +914,7 @@ static class Program {
     [STAThread]
     static void Main(string[] args) {
         if (args.Length > 0 && args[0] == "--test") {
-            foreach (var rd in new DeviceReader[] { new CorsairReader(), new CompxMouseReader(), new KeyboardReader() }) {
+            foreach (var rd in new DeviceReader[] { new CorsairReader(), new CompxMouseReader(), new KeyboardReader(), new DualShockReader() }) {
                 Reading r;
                 try { r = rd.Read(); } catch (Exception ex) { r = new Reading { Status = "Erro: " + ex.Message }; }
                 Console.WriteLine(rd.Name + ": " + (r.Ok ? r.Percent + "% (" + r.Charge + ") " : "") + r.Status);

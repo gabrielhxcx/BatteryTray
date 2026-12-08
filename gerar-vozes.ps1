@@ -5,19 +5,21 @@
 # Outras vozes femininas: pt-BR-ThalitaMultilingualNeural. Masculina: pt-BR-AntonioNeural.
 param(
     [string]$Voz = "pt-BR-FranciscaNeural",
-    [string]$Python = "python"
+    [string]$Python = "python",
+    [switch]$Refazer   # grava de novo mesmo os áudios que já existem (ex.: ao trocar de voz)
 )
 $ErrorActionPreference = "Stop"
 $dir = Join-Path $PSScriptRoot "vozes"
 New-Item -ItemType Directory -Force $dir | Out-Null
 
 $frases = [ordered]@{ "voz-ligada" = "Avisos por voz ligados." }
-foreach ($d in "Headset", "Mouse", "Teclado") {
+foreach ($d in "Headset", "Mouse", "Teclado", "Controle") {
     foreach ($p in 0..20) { $frases[$d.ToLower() + "-" + $p] = "$d com $p% de bateria." }
 }
 
 foreach ($k in $frases.Keys) {
     $out = Join-Path $dir "$k.mp3"
+    if ((Test-Path $out) -and -not $Refazer) { continue }
     & $Python -m edge_tts --voice $Voz --text $frases[$k] --write-media $out
     if ($LASTEXITCODE -ne 0) { throw "Falhou ao gerar $k" }
     "$k  ->  " + $frases[$k]
