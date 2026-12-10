@@ -73,6 +73,8 @@ O script gera o `BatteryTray.exe` e imprime o SHA256 dele, para você conferir c
   - atualizar agora
   - painel sempre na frente: deixa o painel aberto por cima de todos os programas, sem sumir ao clicar fora; clique de novo para desligar
   - tema: Clássico (segue o claro/escuro do Windows) ou Terminal em verde, azul, vermelho, cinza, branco ou roxo
+  - temas com fundo transparente ou diferente: Vidro (acrílico, desfoca o que está atrás), Flutuante (sem fundo, só texto e barras com contorno), Neon cyberpunk, LCD retrô, Anéis (um medidor redondo por dispositivo, sem fundo), Pastel claro e Synthwave
+  - bateria baixa (20% ou menos, fora da tomada) aparece em vermelho ou laranja em todos os temas
   - dispositivos: para cada um, mostrar ou esconder, a partir de quantos % avisar (30, 20, 15, 10 ou nunca) e mover para cima ou para baixo
   - um ícone só na bandeja: mostra só o dispositivo com menos bateria; passe o mouse para ver todos
   - intervalo de leitura (10 s a 5 min)
@@ -85,6 +87,7 @@ O script gera o `BatteryTray.exe` e imprime o SHA256 dele, para você conferir c
   - sair
 - `BatteryTray.exe --test` imprime as leituras no console.
 - `BatteryTray.exe --test-voice` fala a sequência de avisos (20, 15, 10 e 5%) para você conferir a voz.
+- `BatteryTray.exe --snap <pasta>` salva um PNG do painel em cada tema, com dados de exemplo.
 - O histórico das últimas 48 h fica em `%APPDATA%\BatteryTray\historico.txt`.
 - Cada aviso fica registrado em `%APPDATA%\BatteryTray\avisos-log.txt`: a faixa, a leitura e se o áudio tocou.
 - A configuração fica em `%APPDATA%\BatteryTray\config.txt`.

@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -685,25 +686,44 @@ static class History {
 }
 
 // ---------------------------------------------------------------- Temas
-// "classico" segue o claro/escuro do Windows; os outros são o visual de terminal, mudando só a cor.
+// "classico" segue o claro/escuro do Windows; os "terminal" mudam só a cor;
+// os demais (vidro, flutuante, neon, lcd, aneis, pastel, synthwave) têm desenho próprio.
 class Theme {
-    public readonly string Key, Label;
+    public readonly string Key, Label, Kind;
     public readonly Color Accent, Accent2; // cor principal e a de destaque (ex.: "// áudio")
-    Theme(string k, string l, Color a, Color a2) { Key = k; Label = l; Accent = a; Accent2 = a2; }
+    Theme(string k, string l, Color a, Color a2) : this(k, l, a, a2, "terminal") { }
+    Theme(string k, string l, Color a, Color a2, string kind) { Key = k; Label = l; Accent = a; Accent2 = a2; Kind = kind; }
 
     public static readonly Theme[] All = {
-        new Theme("classico", "Clássico (Windows)", Color.Empty, Color.Empty),
+        new Theme("classico", "Clássico (Windows)", Color.Empty, Color.Empty, "classico"),
         new Theme("verde",    "Terminal verde",    Color.FromArgb(57, 255, 136),  Color.FromArgb(0, 200, 255)),
         new Theme("azul",     "Terminal azul",     Color.FromArgb(70, 170, 255),  Color.FromArgb(150, 235, 255)),
         new Theme("vermelho", "Terminal vermelho", Color.FromArgb(255, 72, 72),   Color.FromArgb(255, 170, 90)),
         new Theme("cinza",    "Terminal cinza",    Color.FromArgb(178, 184, 190), Color.FromArgb(240, 240, 240)),
         new Theme("branco",   "Terminal branco",   Color.FromArgb(242, 242, 242), Color.FromArgb(150, 200, 255)),
         new Theme("roxo",     "Terminal roxo",     Color.FromArgb(185, 115, 255), Color.FromArgb(255, 125, 220)),
+        new Theme("vidro",     "Vidro (acrílico)",      Color.FromArgb(240, 244, 255), Color.FromArgb(150, 200, 255), "vidro"),
+        new Theme("flutuante", "Flutuante (sem fundo)", Color.White,                   Color.FromArgb(200, 230, 255), "flutuante"),
+        new Theme("neon",      "Neon cyberpunk",        Color.FromArgb(33, 243, 255),  Color.FromArgb(255, 43, 214),  "neon"),
+        new Theme("lcd",       "LCD retrô",             Color.FromArgb(15, 56, 15),    Color.FromArgb(48, 98, 48),    "lcd"),
+        new Theme("aneis",     "Anéis",                 Color.White,                   Color.FromArgb(200, 230, 255), "aneis"),
+        new Theme("pastel",    "Pastel claro",          Color.FromArgb(181, 157, 219), Color.FromArgb(244, 167, 185), "pastel"),
+        new Theme("synthwave", "Synthwave",             Color.FromArgb(255, 95, 162),  Color.FromArgb(255, 179, 107), "synthwave"),
     };
     public static Theme Current = All[0];
-    public bool Terminal { get { return Key != "classico"; } }
-    // bateria baixa: vermelho, ou âmbar no tema vermelho para não confundir
-    public Color Low { get { return Key == "vermelho" ? Color.FromArgb(255, 190, 0) : Color.FromArgb(255, 70, 70); } }
+    public bool Terminal { get { return Kind == "terminal"; } }
+    public bool Classic { get { return Kind == "classico"; } }
+    // bateria baixa: vermelho, ou âmbar/laranja onde o vermelho se confundiria com o tema
+    public Color Low {
+        get {
+            switch (Key) {
+                case "vermelho": case "synthwave": return Color.FromArgb(255, 190, 0);
+                case "lcd": return Color.FromArgb(170, 30, 20);
+                case "pastel": return Color.FromArgb(226, 80, 90);
+                default: return Color.FromArgb(255, 70, 70);
+            }
+        }
+    }
 
     public static Theme Find(string key) {
         foreach (var t in All) if (t.Key == key) return t;
@@ -735,6 +755,13 @@ static class Painter {
             if (r == null || !r.Ok) return Theme.Mix(Color.Black, t.Accent, 0.5);
             if (r.Percent <= 20 && r.Charge != Charge.Charging && r.Charge != Charge.Full) return t.Low;
             return t.Accent;
+        }
+        if (!t.Classic) { // temas novos: cor do ícone da bandeja
+            if (r == null || !r.Ok) return Color.FromArgb(140, 140, 140);
+            if (r.Percent <= 20 && r.Charge != Charge.Charging && r.Charge != Charge.Full) return t.Low;
+            if (t.Kind == "lcd") return Color.FromArgb(155, 188, 15);
+            if (t.Kind == "neon" || t.Kind == "pastel" || t.Kind == "synthwave") return t.Accent;
+            return light ? Color.FromArgb(20, 20, 20) : Color.White;
         }
         if (r == null || !r.Ok) return Color.FromArgb(140, 140, 140);
         if (r.Charge == Charge.Charging || r.Charge == Charge.Full) return Color.FromArgb(0, 170, 255);
@@ -785,7 +812,7 @@ class Flyout : Form {
     public Flyout() {
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true;
         StartPosition = FormStartPosition.Manual; DoubleBuffered = true; KeyPreview = true;
-        Opacity = 0.88; // um pouco transparente
+        // a janela é "em camadas": cada tema desenha num bitmap com transparência por pixel (veja Render)
         Font = new Font("Segoe UI", 9f);
         Deactivate += delegate { if (!Pinned) Hide(); };
         KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
@@ -813,8 +840,11 @@ class Flyout : Form {
 
     void Place(Rectangle wa) {
         int n = Math.Max(1, Visibles().Count); // sem nenhum: uma linha com o aviso
-        if (Theme.Current.Terminal) { Width = 380; Height = HeadH + n * TRowH + FootH; }
-        else { Width = 320; Height = Pad * 2 + n * RowH + 40; }
+        var t = Theme.Current;
+        if (t.Terminal) { Width = 380; Height = HeadH + n * TRowH + FootH; }
+        else if (t.Classic) { Width = 320; Height = Pad * 2 + n * RowH + 40; }
+        else if (t.Kind == "aneis") { Width = n * RingW + 24; Height = RingH; }
+        else { int m = Inset(t); Width = CardW + m * 2; Height = m * 2 + CHeadH + n * CRowH + CFootH; }
         if (HasPos) {
             var w = Screen.FromPoint(Pos).WorkingArea; // a tela pode ter mudado: mantém o painel dentro dela
             Left = Math.Max(w.Left, Math.Min(Pos.X, w.Right - Width));
@@ -823,8 +853,10 @@ class Flyout : Form {
     }
 
     public void ShowNear() {
+        if (!IsHandleCreated) CreateHandle(); // a janela em camadas precisa do bitmap antes de aparecer
         Place(Screen.FromPoint(Cursor.Position).WorkingArea);
-        Show(); Activate(); Invalidate();
+        Render();
+        Show(); Activate();
         KeepOnTop();
     }
 
@@ -832,7 +864,7 @@ class Flyout : Form {
     public void Relayout() {
         if (!Visible) return;
         Place(Screen.FromControl(this).WorkingArea);
-        Invalidate();
+        Render();
     }
 
     // Reforça o "sempre na frente": outro programa pode ter se colocado por cima
@@ -851,8 +883,99 @@ class Flyout : Form {
         if (Pinned && WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
     }
 
-    protected override void OnPaint(PaintEventArgs e) {
-        if (Theme.Current.Terminal) PaintTerminal(e.Graphics, Theme.Current); else PaintClassic(e);
+    // ------------------------------------------------ janela em camadas (transparência por pixel)
+    protected override CreateParams CreateParams {
+        get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 /* WS_EX_LAYERED */; return cp; }
+    }
+    // Invalidate() de fora (nova leitura, "lendo…") redesenha o bitmap
+    protected override void OnInvalidated(InvalidateEventArgs e) { base.OnInvalidated(e); Render(); }
+
+    [StructLayout(LayoutKind.Sequential)] struct PT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct SZ { public int W, H; }
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] struct BLEND { public byte Op, Flags, Alpha, Format; }
+    [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref PT pDst, ref SZ size, IntPtr src, ref PT pSrc, int key, ref BLEND b, int flags);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+    // desfoque do que está atrás (tema Vidro)
+    [StructLayout(LayoutKind.Sequential)] struct ACCENT { public int State, Flags, Color, Anim; }
+    [StructLayout(LayoutKind.Sequential)] struct WCAD { public int Attr; public IntPtr Data; public int Size; }
+    [DllImport("user32.dll")] static extern int SetWindowCompositionAttribute(IntPtr h, ref WCAD d);
+    int blurState = -1;
+
+    void SetBlur(bool on) {
+        int want = on ? 1 : 0;
+        if (want == blurState) return;
+        blurState = want;
+        var acc = new ACCENT { State = on ? 3 /* ACCENT_ENABLE_BLURBEHIND */ : 0 };
+        int size = Marshal.SizeOf(acc);
+        IntPtr p = Marshal.AllocHGlobal(size);
+        try {
+            Marshal.StructureToPtr(acc, p, false);
+            var d = new WCAD { Attr = 19 /* WCA_ACCENT_POLICY */, Data = p, Size = size };
+            SetWindowCompositionAttribute(Handle, ref d);
+        } catch { } finally { Marshal.FreeHGlobal(p); }
+    }
+
+    public void Render() {
+        if (!IsHandleCreated || Width <= 0 || Height <= 0) return;
+        var t = Theme.Current;
+        SetBlur(t.Kind == "vidro");
+        // clássico e terminais continuam levemente transparentes como antes (88%)
+        using (var bmp = Draw()) Push(bmp, (t.Terminal || t.Classic) ? (byte)224 : (byte)255);
+    }
+
+    Bitmap Draw() {
+        var t = Theme.Current;
+        var bmp = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp)) {
+            if (t.Terminal) PaintTerminal(g, t);
+            else if (t.Classic) PaintClassic(g);
+            else if (t.Kind == "aneis") PaintRings(g, t);
+            else PaintCard(g, t);
+        }
+        return bmp;
+    }
+
+    // --snap: desenha o painel de cada tema num PNG (sobre um fundo de exemplo), para conferir os temas
+    public static void Snap(string dir, List<DeviceReader> readers, Dictionary<string, Reading> last) {
+        Directory.CreateDirectory(dir);
+        var f = new Flyout { Readers = readers, Last = last, Updated = DateTime.Now };
+        foreach (var t in Theme.All) {
+            Theme.Current = t;
+            f.Place(new Rectangle(0, 0, 1920, 1080));
+            using (var bmp = f.Draw())
+            using (var bg = new Bitmap(bmp.Width + 40, bmp.Height + 40)) {
+                using (var g = Graphics.FromImage(bg)) {
+                    var r = new Rectangle(0, 0, bg.Width, bg.Height);
+                    using (var b = new LinearGradientBrush(r, Color.FromArgb(70, 120, 170), Color.FromArgb(220, 170, 110), 35f)) g.FillRectangle(b, r);
+                    using (var pen = new Pen(Color.FromArgb(60, 255, 255, 255), 6)) for (int x = -bg.Height; x < bg.Width; x += 28) g.DrawLine(pen, x, 0, x + bg.Height, bg.Height);
+                    var cm = new ColorMatrix(); cm.Matrix33 = (t.Terminal || t.Classic) ? 224 / 255f : 1f;
+                    using (var ia = new ImageAttributes()) {
+                        ia.SetColorMatrix(cm);
+                        g.DrawImage(bmp, new Rectangle(20, 20, bmp.Width, bmp.Height), 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, ia);
+                    }
+                }
+                bg.Save(Path.Combine(dir, t.Key + ".png"), ImageFormat.Png);
+            }
+        }
+    }
+
+    void Push(Bitmap bmp, byte alpha) {
+        IntPtr screen = GetDC(IntPtr.Zero), mem = CreateCompatibleDC(screen);
+        IntPtr hb = bmp.GetHbitmap(Color.FromArgb(0)), old = SelectObject(mem, hb);
+        try {
+            var dst = new PT { X = Left, Y = Top };
+            var sz = new SZ { W = bmp.Width, H = bmp.Height };
+            var src = new PT();
+            var bl = new BLEND { Op = 0 /* AC_SRC_OVER */, Alpha = alpha, Format = 1 /* AC_SRC_ALPHA */ };
+            UpdateLayeredWindow(Handle, screen, ref dst, ref sz, mem, ref src, 0, ref bl, 2 /* ULW_ALPHA */);
+        } finally {
+            SelectObject(mem, old); DeleteObject(hb); DeleteDC(mem); ReleaseDC(IntPtr.Zero, screen);
+        }
     }
 
     static readonly Dictionary<string, string> Tags = new Dictionary<string, string> { { "corsair", "áudio" }, { "mouse", "ponteiro" }, { "ds4", "jogo" } };
@@ -984,14 +1107,14 @@ class Flyout : Form {
         }
     }
 
-    void PaintClassic(PaintEventArgs e) {
+    void PaintClassic(Graphics g) {
         bool light = Settings.LightTheme;
         Color bg = light ? Color.FromArgb(243, 243, 243) : Color.FromArgb(32, 32, 32);
         Color fg = light ? Color.FromArgb(20, 20, 20) : Color.FromArgb(240, 240, 240);
         Color dim = light ? Color.FromArgb(100, 100, 100) : Color.FromArgb(160, 160, 160);
         Color track = light ? Color.FromArgb(220, 220, 220) : Color.FromArgb(55, 55, 55);
         Color spark = Color.FromArgb(0, 120, 215);
-        var g = e.Graphics; g.Clear(bg);
+        g.Clear(bg);
         g.SmoothingMode = SmoothingMode.AntiAlias; g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         using (var pen = new Pen(light ? Color.FromArgb(210, 210, 210) : Color.FromArgb(60, 60, 60))) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
 
@@ -1028,6 +1151,215 @@ class Flyout : Form {
             string foot = Busy ? "Atualizando…" : (Updated == DateTime.MinValue ? "" : "Atualizado às " + Updated.ToString("HH:mm:ss"));
             g.DrawString((foot == "" ? "" : foot + "   ·   ") + "arraste para mover", fSmall, bDim, Pad, Height - Pad - 30);
             g.DrawString("botão direito no ícone = opções", fSmall, bDim, Pad, Height - Pad - 14);
+        }
+    }
+
+    // ------------------------------------------------ temas novos
+    const int CardW = 340, CHeadH = 44, CRowH = 78, CFootH = 34; // cartão (vidro, flutuante, neon, lcd, pastel, synthwave)
+    const int RingW = 124, RingH = 162;                          // anéis
+    static readonly Color[] Pastels = {
+        Color.FromArgb(181, 157, 219), Color.FromArgb(244, 167, 185), Color.FromArgb(159, 216, 195),
+        Color.FromArgb(250, 200, 150), Color.FromArgb(150, 195, 240) };
+    static int Inset(Theme t) { return t.Kind == "neon" ? 10 : 0; } // espaço para o brilho em volta
+
+    static GraphicsPath Round(RectangleF r, float rad) {
+        var p = new GraphicsPath();
+        if (rad <= 0) { p.AddRectangle(r); return p; }
+        float d = rad * 2;
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+    static void FillRound(Graphics g, Brush b, RectangleF r, float rad) { using (var p = Round(r, rad)) g.FillPath(b, p); }
+
+    static GraphicsPath TextPath(Graphics g, string s, Font f, float x, float y) {
+        var path = new GraphicsPath();
+        path.AddString(s, f.FontFamily, (int)f.Style, f.SizeInPoints * g.DpiY / 72f, new PointF(x, y), StringFormat.GenericTypographic);
+        return path;
+    }
+    // texto com contorno escuro: legível sobre qualquer fundo (temas sem fundo)
+    static void Outlined(Graphics g, GraphicsPath path, Color c) {
+        float h = path.GetBounds().Height; // contorno proporcional: fino nas letras pequenas
+        using (var pen = new Pen(Color.FromArgb(170, 0, 0, 0), Math.Max(2.5f, Math.Min(4f, h * 0.2f))) { LineJoin = LineJoin.Round }) g.DrawPath(pen, path);
+        using (var b = new SolidBrush(c)) g.FillPath(b, path);
+    }
+    // modo 0: normal, 1: contorno escuro, 2: brilho neon
+    static void Txt(Graphics g, string s, Font f, Color c, float x, float y, int mode) {
+        if (mode == 1) { using (var p = TextPath(g, s, f, x, y)) Outlined(g, p, c); return; }
+        var sf = StringFormat.GenericTypographic;
+        if (mode == 2) {
+            using (var g2 = new SolidBrush(Color.FromArgb(28, c)))
+                for (int dx = -2; dx <= 2; dx++) for (int dy = -2; dy <= 2; dy++)
+                    if (dx * dx + dy * dy >= 4) g.DrawString(s, f, g2, x + dx, y + dy, sf);
+            using (var g1 = new SolidBrush(Color.FromArgb(70, c))) {
+                g.DrawString(s, f, g1, x - 1, y, sf); g.DrawString(s, f, g1, x + 1, y, sf);
+                g.DrawString(s, f, g1, x, y - 1, sf); g.DrawString(s, f, g1, x, y + 1, sf);
+            }
+        }
+        using (var b = new SolidBrush(c)) g.DrawString(s, f, b, x, y, sf);
+    }
+    // texto com contorno centrado em (cx, cy)
+    static void Centered(Graphics g, string s, Font f, Color c, float cx, float cy) {
+        using (var p = TextPath(g, s, f, 0, 0)) {
+            var b = p.GetBounds();
+            using (var m = new Matrix()) { m.Translate(cx - b.X - b.Width / 2, cy - b.Y - b.Height / 2); p.Transform(m); }
+            Outlined(g, p, c);
+        }
+    }
+    static string Fit(Graphics g, string s, Font f, float w) {
+        if (W(g, s, f) <= w) return s;
+        while (s.Length > 1 && W(g, s + "…", f) > w) s = s.Substring(0, s.Length - 1);
+        return s.TrimEnd() + "…";
+    }
+    static bool IsLow(Reading r) { return r != null && r.Ok && r.Percent <= 20 && r.Charge != Charge.Charging && r.Charge != Charge.Full; }
+
+    static void Bar(Graphics g, string k, RectangleF r, int p, Color c, Color track, Theme t) {
+        p = Math.Max(0, Math.Min(100, p));
+        if (k == "lcd") { // blocos, como numa tela de LCD
+            using (var b = new SolidBrush(track)) g.FillRectangle(b, r);
+            const float seg = 8, gap = 2;
+            int n = (int)((r.Width + gap) / (seg + gap));
+            int lit = (int)Math.Round(n * p / 100.0);
+            using (var b = new SolidBrush(c)) for (int i = 0; i < lit; i++) g.FillRectangle(b, r.X + i * (seg + gap), r.Y, seg, r.Height);
+            return;
+        }
+        float rad = r.Height / 2;
+        if (k == "flutuante") using (var pen = new Pen(Color.FromArgb(160, 0, 0, 0), 3f)) using (var pth = Round(r, rad)) g.DrawPath(pen, pth);
+        using (var b = new SolidBrush(track)) FillRound(g, b, r, rad);
+        if (p == 0) return;
+        var fr = new RectangleF(r.X, r.Y, Math.Max(r.Height, r.Width * p / 100f), r.Height);
+        if (k == "neon") using (var gb = new SolidBrush(Color.FromArgb(55, c))) FillRound(g, gb, RectangleF.Inflate(fr, 3, 3), rad + 3);
+        if (k == "synthwave" && c == t.Accent) {
+            using (var gb = new LinearGradientBrush(RectangleF.Inflate(r, 1, 0), t.Accent, t.Accent2, 0f)) FillRound(g, gb, fr, rad);
+        } else using (var b = new SolidBrush(c)) FillRound(g, b, fr, rad);
+    }
+
+    void PaintCard(Graphics g, Theme t) {
+        string k = t.Kind;
+        int m = Inset(t);
+        var card = new RectangleF(m, m, Width - m * 2, Height - m * 2);
+        g.Clear(Color.Transparent);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias; // sem ClearType: o fundo pode ser transparente
+        Color text, dim, track, headC; string font = "Segoe UI", head; int mode = 0; bool upper = false, pct = true; float pad = 18;
+        switch (k) {
+            case "vidro":
+                using (var b = new SolidBrush(Color.FromArgb(150, 18, 22, 30))) g.FillRectangle(b, card);
+                using (var pen = new Pen(Color.FromArgb(70, 255, 255, 255))) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+                text = Color.White; dim = Color.FromArgb(190, 200, 215); track = Color.FromArgb(60, 255, 255, 255);
+                head = "Baterias"; headC = text;
+                break;
+            case "flutuante":
+                // quase invisível (alfa 1): o painel continua clicável e arrastável
+                using (var b = new SolidBrush(Color.FromArgb(1, 0, 0, 0))) g.FillRectangle(b, card);
+                text = Color.White; dim = Color.FromArgb(225, 230, 235); track = Color.FromArgb(110, 0, 0, 0);
+                mode = 1; head = "Baterias"; headC = text;
+                break;
+            case "neon":
+                using (var p = Round(card, 10)) {
+                    for (int i = m; i >= 2; i -= 2)
+                        using (var pen = new Pen(Color.FromArgb(10 + (m - i) * 4, t.Accent2), i * 2)) g.DrawPath(pen, p);
+                    using (var b = new SolidBrush(Color.FromArgb(11, 6, 20))) g.FillPath(b, p);
+                    using (var pen = new Pen(t.Accent2, 1.5f)) g.DrawPath(pen, p);
+                }
+                text = t.Accent; dim = Theme.Mix(Color.FromArgb(11, 6, 20), t.Accent, 0.6); track = Color.FromArgb(32, 22, 52);
+                font = Theme.Mono; mode = 2; upper = true; head = "// BATTERY_SYS"; headC = t.Accent2;
+                break;
+            case "lcd":
+                using (var b = new SolidBrush(Color.FromArgb(59, 74, 18))) FillRound(g, b, card, 12);
+                using (var b = new SolidBrush(Color.FromArgb(155, 188, 15))) FillRound(g, b, RectangleF.Inflate(card, -9, -9), 4);
+                text = t.Accent; dim = t.Accent2; track = Color.FromArgb(139, 172, 15);
+                font = Theme.Mono; upper = true; pct = false; pad = 24; head = "BATTERY"; headC = text;
+                break;
+            case "pastel":
+                using (var b = new SolidBrush(Color.FromArgb(253, 246, 238))) FillRound(g, b, card, 18);
+                using (var pen = new Pen(Color.FromArgb(236, 224, 214))) using (var p = Round(new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), 18)) g.DrawPath(pen, p);
+                text = Color.FromArgb(74, 59, 82); dim = Color.FromArgb(154, 138, 163); track = Color.FromArgb(234, 223, 240);
+                head = "Baterias"; headC = dim;
+                break;
+            default: // synthwave
+                using (var b = new LinearGradientBrush(RectangleF.Inflate(card, 0, 1), Color.Black, Color.Black, 90f)) {
+                    var cb = new ColorBlend();
+                    cb.Colors = new[] { Color.FromArgb(43, 16, 85), Color.FromArgb(122, 31, 107), Color.FromArgb(217, 87, 43) };
+                    cb.Positions = new[] { 0f, 0.6f, 1f };
+                    b.InterpolationColors = cb;
+                    FillRound(g, b, card, 12);
+                }
+                text = Color.FromArgb(255, 227, 245); dim = Color.FromArgb(240, 190, 222); track = Color.FromArgb(90, 0, 0, 0);
+                head = "BATTERYTRAY"; headC = t.Accent2;
+                break;
+        }
+        bool seg = font == "Segoe UI";
+        float x0 = m + pad, x1 = Width - m - pad;
+        using (var fHead = new Font(font, 9.5f, FontStyle.Bold))
+        using (var fName = new Font(seg ? "Segoe UI Semibold" : font, 10f, seg ? FontStyle.Regular : FontStyle.Bold))
+        using (var fBig = new Font(font, 20f, FontStyle.Bold))
+        using (var fPct = new Font(font, 10f, FontStyle.Bold))
+        using (var fSmall = new Font(font, 8.5f)) {
+            Txt(g, head, fHead, headC, x0, m + 16, mode);
+            if (Busy) { string l = "lendo…"; Txt(g, l, fSmall, dim, x1 - W(g, l, fSmall), m + 17, mode); }
+            float y = m + CHeadH;
+            var shown = Visibles();
+            if (shown.Count == 0) Txt(g, "Nenhum dispositivo conectado", fName, dim, x0, y + 28, mode);
+            for (int i = 0; i < shown.Count; i++) {
+                var rd = shown[i];
+                Reading r; Last.TryGetValue(rd.Id, out r);
+                bool ok = r != null && r.Ok, low = IsLow(r);
+                Color c = k == "pastel" ? Pastels[i % Pastels.Length] : (k == "neon" && i % 2 == 1) ? t.Accent2 : t.Accent;
+                if (low) c = t.Low;
+                Color numC = low ? t.Low : (k == "neon" ? c : text);
+                string num = ok ? r.Percent.ToString() : "--";
+                float wp = pct ? W(g, "%", fPct) : 0, wn = W(g, num, fBig), nx = x1 - wp - wn;
+                Txt(g, Fit(g, upper ? rd.Name.ToUpper() : rd.Name, fName, nx - x0 - 10), fName, text, x0, y + 8, mode);
+                Txt(g, num, fBig, numC, nx, y, mode);
+                if (pct) Txt(g, "%", fPct, numC, nx + wn + 1, y + 14, mode);
+                string status = r == null ? "Lendo…" : r.Status;
+                string est = History.Estimate(rd.Id, r);
+                if (est != null) status += " · " + est;
+                Txt(g, Fit(g, status, fSmall, x1 - x0), fSmall, dim, x0, y + 32, mode);
+                Bar(g, k, new RectangleF(x0, y + 54, x1 - x0, k == "lcd" ? 10 : 8), ok ? r.Percent : 0, c, track, t);
+                y += CRowH;
+            }
+            string when = Busy ? "atualizando…" : (Updated == DateTime.MinValue ? "" : "Atualizado às " + Updated.ToString("HH:mm:ss"));
+            string drag = "arraste para mover";
+            float fy = Height - m - CFootH + 8;
+            Txt(g, when, fSmall, dim, x0, fy, mode);
+            Txt(g, drag, fSmall, dim, x1 - W(g, drag, fSmall), fy, mode);
+        }
+    }
+
+    void PaintRings(Graphics g, Theme t) {
+        g.Clear(Color.FromArgb(1, 0, 0, 0)); // quase invisível (alfa 1): dá para clicar e arrastar
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        var shown = Visibles();
+        using (var fNum = new Font("Segoe UI", 16f, FontStyle.Bold))
+        using (var fName = new Font("Segoe UI Semibold", 9.5f))
+        using (var fSmall = new Font("Segoe UI", 8f)) {
+            if (shown.Count == 0) { Centered(g, "Nenhum dispositivo", fName, Color.White, Width / 2f, Height / 2f); return; }
+            const float D = 88, top = 14;
+            for (int i = 0; i < shown.Count; i++) {
+                var rd = shown[i];
+                Reading r; Last.TryGetValue(rd.Id, out r);
+                bool ok = r != null && r.Ok, low = IsLow(r);
+                bool chg = ok && (r.Charge == Charge.Charging || r.Charge == Charge.Full);
+                Color c = low ? t.Low : (chg ? t.Accent2 : t.Accent);
+                float cx = 12 + i * RingW + RingW / 2f;
+                var box = new RectangleF(cx - D / 2, top, D, D);
+                using (var pen = new Pen(Color.FromArgb(150, 0, 0, 0), 13f)) g.DrawEllipse(pen, box);       // contorno escuro
+                using (var pen = new Pen(Color.FromArgb(70, 255, 255, 255), 7f)) g.DrawEllipse(pen, box);   // trilho
+                if (ok && r.Percent > 0)
+                    using (var pen = new Pen(c, 7f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                        g.DrawArc(pen, box, -90, 360f * Math.Min(100, r.Percent) / 100f);
+                Centered(g, ok ? r.Percent + "%" : "--", fNum, low ? t.Low : Color.White, cx, top + D / 2);
+                string name = rd.Short ?? rd.Name;
+                Centered(g, Fit(g, name, fName, RingW - 10), fName, Color.White, cx, top + D + 20);
+                string sub = History.Estimate(rd.Id, r) ?? (r == null ? "Lendo…" : r.Status);
+                Centered(g, Fit(g, sub, fSmall, RingW - 8), fSmall, Color.FromArgb(225, 230, 235), cx, top + D + 39);
+            }
         }
     }
 }
@@ -1456,6 +1788,17 @@ static class Program {
             foreach (var b in BleBattery.All())
                 if (b.Percent >= 0 && !BleReader.Excluded(b.Name))
                     Console.WriteLine("Bluetooth " + b.Name + ": " + b.Percent + "% (" + (b.Connected ? "conectado" : "desconectado") + ")");
+            return;
+        }
+        if (args.Length > 1 && args[0] == "--snap") {
+            // dados de exemplo: cheio, carregando, bateria baixa e um BLE
+            var rs = new List<DeviceReader> { new CorsairReader(), new CompxMouseReader(), new KeyboardReader(), new DualShockReader() };
+            var last = new Dictionary<string, Reading>();
+            last[rs[0].Id] = new Reading { Present = true, Ok = true, Percent = 82, Status = "Sem fio" };
+            last[rs[1].Id] = new Reading { Present = true, Ok = true, Percent = 47, Charge = Charge.Charging, Status = "Carregando" };
+            last[rs[2].Id] = new Reading { Present = true, Ok = true, Percent = 64, Status = "Bluetooth (BT1)" };
+            last[rs[3].Id] = new Reading { Present = true, Ok = true, Percent = 12, Status = "Bluetooth" };
+            Flyout.Snap(args[1], rs, last);
             return;
         }
         if (args.Length > 0 && args[0] == "--test-voice") {
