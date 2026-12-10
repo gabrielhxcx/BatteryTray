@@ -12,6 +12,7 @@ Código aberto (licença MIT): um arquivo C# só, sem dependências, sem interne
 | Mouse Redragon Storm Pro M808-KS | Compx `25A7:FA07` | Feature `0x08` `08 04 00… 49` → resposta Input `0x09`, byte 6 = nível 0–10 (×10%), byte 7 = cabo |
 | Teclado Redragon K618 | Bluetooth LE "BT5.0 KB" (modo BT1) | Lê a porcentagem que o próprio Windows guarda (propriedade `{104EA319-…},2` do dispositivo `BTHLE`) |
 | Controle PS4 DualShock 4 | Bluetooth ou cabo (`054C:05C4` / `054C:09CC`) | Só escuta o relatório que o controle já manda: Bluetooth `0x11` byte 32, cabo `0x01` byte 30 (nível em 4 bits, bit `0x10` = cabo) |
+| Outros dispositivos Bluetooth LE | Qualquer um pareado que informe bateria (fone, mouse, caneta…) | Igual ao teclado: a porcentagem que o Windows já guarda. Aparecem sozinhos na primeira leitura em que informam bateria |
 
 ### Teclado K618: só no modo BT1
 A bateria só aparece com o teclado no modo **BT1 (FN+1)**. Nesse modo ele é Bluetooth LE e informa a bateria pelo serviço padrão (GATT `0x180F`). O Windows lê esse valor sozinho, e é o mesmo número que aparece em Configurações > Bluetooth. O BatteryTray só consulta esse valor e não envia nada ao teclado.
@@ -61,20 +62,30 @@ O script gera o `BatteryTray.exe` e imprime o SHA256 dele, para você conferir c
 | `gerar-vozes.ps1` | Grava os áudios dos avisos falados |
 
 ## Uso
-- **Clique esquerdo** em um ícone abre um painel com os dispositivos conectados.
+- **Clique esquerdo** em um ícone, ou **Ctrl+Alt+B** de qualquer lugar, abre um painel com os dispositivos conectados.
+- O painel mostra, para cada dispositivo:
+  - a bateria nas últimas 24 h, num gráfico pequeno;
+  - o tempo estimado ("≈ 6 h restantes" ou "cheio em ≈ 40 min"), calculado pelo próprio histórico depois de uns 20 minutos de uso.
+- **Arraste o painel** para onde quiser: a posição fica salva. "Voltar o painel para o canto" desfaz.
+- Ao conectar ou desconectar um dispositivo, a leitura é refeita na hora, sem esperar o intervalo.
 - Dispositivo desligado ou desconectado some da bandeja e do painel, e volta sozinho quando reconecta. Se todos estiverem desconectados, fica um ícone só, para o menu continuar acessível.
 - **Clique direito** abre o menu:
   - atualizar agora
   - painel sempre na frente: deixa o painel aberto por cima de todos os programas, sem sumir ao clicar fora; clique de novo para desligar
-  - intervalo de leitura (10 s a 5 min)
-  - avisos de bateria baixa em 20, 15, 10 e 5%: um aviso por faixa, nunca enquanto carrega
-  - falar o aviso em voz alta (ex.: "Mouse com 15% de bateria"), veja [Voz dos avisos](#voz-dos-avisos)
-  - testar a voz do aviso
   - tema: Clássico (segue o claro/escuro do Windows) ou Terminal em verde, azul, vermelho, cinza, branco ou roxo
+  - dispositivos: para cada um, mostrar ou esconder, a partir de quantos % avisar (30, 20, 15, 10 ou nunca) e mover para cima ou para baixo
+  - um ícone só na bandeja: mostra só o dispositivo com menos bateria; passe o mouse para ver todos
+  - intervalo de leitura (10 s a 5 min)
+  - avisos de bateria baixa: um aviso por faixa (30, 20, 15, 10 e 5%, a partir do limite de cada dispositivo), nunca enquanto carrega
+  - aviso de carga completa: quando um dispositivo que estava carregando chega a 100%
+  - falar os avisos em voz alta (ex.: "Mouse com 15% de bateria"), veja [Voz dos avisos](#voz-dos-avisos)
+  - testar a voz do aviso
+  - atalho Ctrl+Alt+B (pode desligar se outro programa usar a mesma tecla)
   - iniciar com o Windows
   - sair
 - `BatteryTray.exe --test` imprime as leituras no console.
 - `BatteryTray.exe --test-voice` fala a sequência de avisos (20, 15, 10 e 5%) para você conferir a voz.
+- O histórico das últimas 48 h fica em `%APPDATA%\BatteryTray\historico.txt`.
 - Cada aviso fica registrado em `%APPDATA%\BatteryTray\avisos-log.txt`: a faixa, a leitura e se o áudio tocou.
 - A configuração fica em `%APPDATA%\BatteryTray\config.txt`.
 
@@ -88,12 +99,12 @@ python -m pip install --user edge-tts
 powershell -ExecutionPolicy Bypass -File gerar-vozes.ps1
 ```
 
-O script só grava os áudios que ainda não existem. Para outra voz, use `-Voz pt-BR-ThalitaMultilingualNeural` (feminina) ou `-Voz pt-BR-AntonioNeural` (masculina), junto com `-Refazer`. Os áudios não ficam no repositório: cada um gera os seus.
+O script só grava os áudios que ainda não existem. Para outra voz, use `-Voz pt-BR-ThalitaMultilingualNeural` (feminina) ou `-Voz pt-BR-AntonioNeural` (masculina), junto com `-Refazer`. Os áudios não ficam no repositório: cada um gera os seus. Quem já tinha gerado antes da versão 1.1 pode rodar o script de novo: ele grava só os áudios novos (21 a 30% e "carga completa").
 
 ## O que o programa faz no seu PC
 - Abre os receptores HID listados acima e manda os comandos de leitura de bateria. Nenhum comando grava nada no dispositivo.
 - Para o teclado, só consulta a propriedade de bateria que o Windows já mantém para o dispositivo Bluetooth.
-- Grava `%APPDATA%\BatteryTray\config.txt`, o `teclado-log.txt` da escuta passiva e o `avisos-log.txt`.
+- Grava `%APPDATA%\BatteryTray\config.txt`, o `historico.txt`, o `teclado-log.txt` da escuta passiva e o `avisos-log.txt`.
 - Grava `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BatteryTray`, mas só quando você marca "Iniciar com o Windows". Desmarcar apaga.
 - Não acessa a internet. Só o `gerar-vozes.ps1`, que você roda à parte, usa a internet para gravar os áudios.
 

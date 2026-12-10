@@ -14,7 +14,8 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 
 $frases = [ordered]@{ "voz-ligada" = "Avisos por voz ligados." }
 foreach ($d in "Headset", "Mouse", "Teclado", "Controle") {
-    foreach ($p in 0..20) { $frases[$d.ToLower() + "-" + $p] = "$d com $p% de bateria." }
+    foreach ($p in 0..30) { $frases[$d.ToLower() + "-" + $p] = "$d com $p% de bateria." }
+    $frases[$d.ToLower() + "-carregado"] = "$d carregado. Pode tirar do cabo."
 }
 
 foreach ($k in $frases.Keys) {

@@ -19,9 +19,9 @@ using System.Reflection;
 [assembly: AssemblyProduct("BatteryTray")]
 [assembly: AssemblyCompany("BatteryTray (código aberto, licença MIT)")]
 [assembly: AssemblyCopyright("Licença MIT")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("1.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0")]
 [assembly: ComVisible(false)]
 
 namespace BatteryTray {
@@ -256,40 +256,75 @@ static class BleBattery {
     [DllImport("setupapi.dll", SetLastError = true)] static extern bool SetupDiEnumDeviceInfo(IntPtr set, int index, ref SP_DEVINFO_DATA d);
     [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetupDiGetDevicePropertyW(IntPtr set, ref SP_DEVINFO_DATA d, ref DEVPROPKEY key, out uint type, byte[] buf, int size, out int req, int flags);
     [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetupDiGetDeviceInstanceIdW(IntPtr set, ref SP_DEVINFO_DATA d, System.Text.StringBuilder id, int size, out int req);
 
-    static readonly DEVPROPKEY KeyName      = new DEVPROPKEY("a45c254e-df1c-4efd-8020-67d146a850e0", 14); // DEVPKEY_Device_FriendlyName
+    static readonly DEVPROPKEY KeyName     = new DEVPROPKEY("a45c254e-df1c-4efd-8020-67d146a850e0", 14); // DEVPKEY_Device_FriendlyName
     static readonly DEVPROPKEY KeyBattery   = new DEVPROPKEY("104ea319-6ee2-4701-bd47-8ddbf425bbe5", 2);  // nível 0-100 (byte)
     static readonly DEVPROPKEY KeyUpdated   = new DEVPROPKEY("104ea319-6ee2-4701-bd47-8ddbf425bbe5", 7);  // quando o nível foi lido (FILETIME)
     static readonly DEVPROPKEY KeyConnected = new DEVPROPKEY("83da6326-97a6-4088-9453-a1923f573b29", 15); // conectado agora (boolean)
 
-    public class Info { public string Name = ""; public int Percent = -1; public bool Connected; public DateTime Updated; }
+    public class Info { public string Id = "", Name = ""; public int Percent = -1; public bool Connected; public DateTime Updated; }
 
     static byte[] Get(IntPtr set, ref SP_DEVINFO_DATA d, DEVPROPKEY key) {
         uint type; int req; var buf = new byte[512];
         return SetupDiGetDevicePropertyW(set, ref d, ref key, out type, buf, buf.Length, out req, 0) && req > 0 ? buf : null;
     }
 
-    // Primeiro dispositivo BLE emparelhado cujo nome contém algum dos trechos dados
-    public static Info Find(params string[] names) {
+    // Todos os dispositivos BLE emparelhados (Percent = -1 quando o Windows não informa bateria)
+    public static List<Info> All() {
+        var list = new List<Info>();
         IntPtr set = SetupDiGetClassDevsW(IntPtr.Zero, "BTHLE", IntPtr.Zero, 0x6); // DIGCF_PRESENT | DIGCF_ALLCLASSES
-        if (set == new IntPtr(-1)) return null;
+        if (set == new IntPtr(-1)) return list;
         try {
             for (int i = 0; ; i++) {
                 var d = new SP_DEVINFO_DATA(); d.cbSize = Marshal.SizeOf(d);
-                if (!SetupDiEnumDeviceInfo(set, i, ref d)) return null;
+                if (!SetupDiEnumDeviceInfo(set, i, ref d)) break;
                 var nb = Get(set, ref d, KeyName); if (nb == null) continue;
-                string name = System.Text.Encoding.Unicode.GetString(nb).Split('\0')[0];
-                bool match = false;
-                foreach (var n in names) if (name.IndexOf(n, StringComparison.OrdinalIgnoreCase) >= 0) match = true;
-                if (!match) continue;
-                var info = new Info { Name = name };
+                var info = new Info { Name = System.Text.Encoding.Unicode.GetString(nb).Split('\0')[0] };
+                var sb = new System.Text.StringBuilder(400); int req;
+                if (SetupDiGetDeviceInstanceIdW(set, ref d, sb, sb.Capacity, out req)) {
+                    string[] parts = sb.ToString().Split('\\'); // BTHLE\DEV_D48908C51F1F\8&...
+                    info.Id = (parts.Length > 1 ? parts[1] : parts[0]).ToLowerInvariant();
+                }
                 var b = Get(set, ref d, KeyBattery); if (b != null) info.Percent = b[0];
                 var c = Get(set, ref d, KeyConnected); info.Connected = c != null && c[0] != 0;
                 var t = Get(set, ref d, KeyUpdated); if (t != null) { long ft = BitConverter.ToInt64(t, 0); if (ft > 0) info.Updated = DateTime.FromFileTime(ft); }
-                return info;
+                list.Add(info);
             }
         } finally { SetupDiDestroyDeviceInfoList(set); }
+        return list;
     }
+
+    // Primeiro dispositivo BLE emparelhado cujo nome contém algum dos trechos dados
+    public static Info Find(params string[] names) {
+        foreach (var info in All())
+            foreach (var n in names) if (info.Name.IndexOf(n, StringComparison.OrdinalIgnoreCase) >= 0) return info;
+        return null;
+    }
+}
+
+// Qualquer outro dispositivo Bluetooth LE que informe bateria (fone, mouse, caneta...), descoberto sozinho
+class BleReader : DeviceReader {
+    public const string Prefix = "ble:";
+    readonly string devId;
+    public BleReader(BleBattery.Info info) {
+        devId = info.Id; Id = Prefix + info.Id; Name = info.Name;
+        Short = info.Name.Length > 20 ? info.Name.Substring(0, 20) : info.Name;
+    }
+    // o teclado K618 já tem leitor próprio
+    public static bool Excluded(string name) {
+        return name.IndexOf("BT5.0 KB", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("K618", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+    public static Reading ToReading(BleBattery.Info b) {
+        if (b == null) return new Reading { Status = "Não encontrado" };
+        if (!b.Connected || b.Percent < 0) return new Reading { Present = true, Status = "Bluetooth desconectado" };
+        return new Reading { Present = true, Ok = true, Percent = Math.Min(100, b.Percent), Status = "Bluetooth" + KeyboardReader.Since(b.Updated) };
+    }
+    public Reading From(List<BleBattery.Info> all) {
+        foreach (var b in all) if (b.Id == devId) return ToReading(b);
+        return ToReading(null);
+    }
+    public override Reading Read() { return From(BleBattery.All()); }
 }
 
 // Teclado Redragon K618. No modo BT1 (FN+1) ele é Bluetooth LE ("BT5.0 KB") e o Windows informa a bateria.
@@ -314,7 +349,7 @@ class KeyboardReader : DeviceReader {
                    "Receptor conectado · " + n + " pacote(s) recebido(s), veja o log";
         return new Reading { Present = true, Status = s };
     }
-    static string Since(DateTime t) {
+    public static string Since(DateTime t) {
         if (t == default(DateTime)) return "";
         return t.Date == DateTime.Today ? " (" + t.ToString("HH:mm") + ")" : " (" + t.ToString("dd/MM HH:mm") + ")";
     }
@@ -417,8 +452,9 @@ static class Voice {
     }
     public static void Play(string clip, string text) {
         try {
-            string f = Path.Combine(Dir, clip + ".mp3");
-            if (File.Exists(f)) {
+            string f = null;
+            try { f = Path.Combine(Dir, clip + ".mp3"); } catch { } // nome com caractere inválido: usa a voz do Windows
+            if (f != null && File.Exists(f)) {
                 mciSendString("close aviso", null, 0, IntPtr.Zero); // fecha um áudio que tenha ficado aberto
                 int open = mciSendString("open \"" + f + "\" type mpegvideo alias aviso", null, 0, IntPtr.Zero);
                 int play = open == 0 ? mciSendString("play aviso wait", null, 0, IntPtr.Zero) : -1;
@@ -438,6 +474,9 @@ static class Voice {
     }
     public static void LowBattery(string device, int percent) {
         Say(device.ToLowerInvariant() + "-" + percent, device + " com " + percent + " por cento de bateria");
+    }
+    public static void Full(string device) {
+        Say(device.ToLowerInvariant() + "-carregado", device + " carregado. Pode tirar do cabo.");
     }
 
     // Registro dos avisos (%APPDATA%\BatteryTray\avisos-log.txt), para conferir quando e por que cada um tocou
@@ -469,8 +508,24 @@ class Settings {
     public bool Speak = true;
     public bool Pinned; // painel sempre na frente, sem esconder ao clicar fora
     public string Theme = "classico"; // ver class Theme
-    static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BatteryTray"); } }
+    public bool NotifyFull = true;  // avisar quando terminar de carregar
+    public bool Compact;            // um ícone só na bandeja, com a menor bateria
+    public bool Hotkey = true;      // Ctrl+Alt+B abre o painel
+    public bool HasPos; public Point Pos; // onde o painel foi arrastado
+    public List<string> Order = new List<string>();          // ordem dos dispositivos
+    public HashSet<string> Hidden = new HashSet<string>();   // escondidos da bandeja e do painel
+    public Dictionary<string, int> Alert = new Dictionary<string, int>(); // a partir de quantos % avisar (0 = nunca)
+
+    public int AlertStart(string id) { int v; return Alert.TryGetValue(id, out v) ? v : 20; }
+
+    public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BatteryTray"); } }
     static string FilePath { get { return Path.Combine(Dir, "config.txt"); } }
+
+    static List<string> SplitList(string v) {
+        var l = new List<string>();
+        foreach (var p in v.Split(',')) if (p.Trim() != "") l.Add(p.Trim());
+        return l;
+    }
 
     public static Settings Load() {
         var s = new Settings();
@@ -483,12 +538,32 @@ class Settings {
                 if (kv[0] == "speak") s.Speak = kv[1] == "1";
                 if (kv[0] == "pinned") s.Pinned = kv[1] == "1";
                 if (kv[0] == "theme") s.Theme = kv[1].Trim();
+                if (kv[0] == "full") s.NotifyFull = kv[1] == "1";
+                if (kv[0] == "compact") s.Compact = kv[1] == "1";
+                if (kv[0] == "hotkey") s.Hotkey = kv[1] == "1";
+                if (kv[0] == "pos") {
+                    var xy = kv[1].Split(','); int x, y;
+                    if (xy.Length == 2 && int.TryParse(xy[0], out x) && int.TryParse(xy[1], out y)) { s.HasPos = true; s.Pos = new Point(x, y); }
+                }
+                if (kv[0] == "order") s.Order = SplitList(kv[1]);
+                if (kv[0] == "hidden") foreach (var id in SplitList(kv[1])) s.Hidden.Add(id);
+                if (kv[0].StartsWith("alert.") && int.TryParse(kv[1], out n) && n >= 0 && n <= 100) s.Alert[kv[0].Substring(6)] = n;
             }
         } catch { }
         return s;
     }
     public void Save() {
-        try { Directory.CreateDirectory(Dir); File.WriteAllLines(FilePath, new[] { "interval=" + Interval, "notify=" + (Notify ? "1" : "0"), "speak=" + (Speak ? "1" : "0"), "pinned=" + (Pinned ? "1" : "0"), "theme=" + Theme }); } catch { }
+        try {
+            Directory.CreateDirectory(Dir);
+            var l = new List<string> {
+                "interval=" + Interval, "notify=" + (Notify ? "1" : "0"), "speak=" + (Speak ? "1" : "0"), "pinned=" + (Pinned ? "1" : "0"), "theme=" + Theme,
+                "full=" + (NotifyFull ? "1" : "0"), "compact=" + (Compact ? "1" : "0"), "hotkey=" + (Hotkey ? "1" : "0"),
+                "order=" + string.Join(",", Order.ToArray()), "hidden=" + string.Join(",", new List<string>(Hidden).ToArray())
+            };
+            if (HasPos) l.Add("pos=" + Pos.X + "," + Pos.Y);
+            foreach (var kv in Alert) l.Add("alert." + kv.Key + "=" + kv.Value);
+            File.WriteAllLines(FilePath, l.ToArray());
+        } catch { }
     }
 
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -506,6 +581,106 @@ class Settings {
             try { using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")) { object v = k == null ? null : k.GetValue("SystemUsesLightTheme"); return v is int && (int)v == 1; } }
             catch { return false; }
         }
+    }
+}
+
+// ---------------------------------------------------------------- Histórico
+// Guarda as leituras das últimas 48 h em %APPDATA%\BatteryTray\historico.txt, para o gráfico do painel
+// e a estimativa de tempo restante. Linha: yyyyMMddHHmmss;id;porcentagem;carregando(0/1)
+static class History {
+    public class Sample { public DateTime T; public int P; public bool C; }
+    static readonly Dictionary<string, List<Sample>> data = new Dictionary<string, List<Sample>>();
+    static readonly TimeSpan Keep = TimeSpan.FromHours(48);
+    static string FilePath { get { return Path.Combine(Settings.Dir, "historico.txt"); } }
+
+    public static void Load() {
+        try {
+            if (!File.Exists(FilePath)) return;
+            DateTime min = DateTime.Now - Keep;
+            foreach (var line in File.ReadAllLines(FilePath)) {
+                var p = line.Split(';'); if (p.Length != 4) continue;
+                DateTime t; int pct;
+                if (!DateTime.TryParseExact(p[0], "yyyyMMddHHmmss", null, System.Globalization.DateTimeStyles.None, out t) || t < min) continue;
+                if (!int.TryParse(p[2], out pct)) continue;
+                List(p[1]).Add(new Sample { T = t, P = pct, C = p[3] == "1" });
+            }
+            foreach (var l in data.Values) l.Sort((a, b) => a.T.CompareTo(b.T));
+        } catch { }
+    }
+
+    static List<Sample> List(string id) {
+        List<Sample> l;
+        if (!data.TryGetValue(id, out l)) { l = new List<Sample>(); data[id] = l; }
+        return l;
+    }
+
+    public static List<Sample> Get(string id) {
+        List<Sample> l;
+        return data.TryGetValue(id, out l) ? l : new List<Sample>();
+    }
+
+    public static void Add(string id, Reading r) {
+        if (r == null || !r.Ok) return;
+        var l = List(id);
+        var s = new Sample { T = DateTime.Now, P = r.Percent, C = r.Charge == Charge.Charging || r.Charge == Charge.Full };
+        if (l.Count > 0) {
+            var e = l[l.Count - 1];
+            if (e.P == s.P && e.C == s.C && s.T - e.T < TimeSpan.FromMinutes(5)) return; // nada mudou: não repete
+        }
+        l.Add(s);
+        DateTime min = DateTime.Now - Keep;
+        while (l.Count > 0 && l[0].T < min) l.RemoveAt(0);
+        try {
+            Directory.CreateDirectory(Settings.Dir);
+            var fi = new FileInfo(FilePath);
+            if (fi.Exists && fi.Length > 512 * 1024) Rewrite();
+            else File.AppendAllText(FilePath, Line(id, s) + Environment.NewLine);
+        } catch { }
+    }
+
+    static string Line(string id, Sample s) { return s.T.ToString("yyyyMMddHHmmss") + ";" + id + ";" + s.P + ";" + (s.C ? "1" : "0"); }
+
+    static void Rewrite() {
+        var lines = new List<string>();
+        foreach (var kv in data) foreach (var s in kv.Value) lines.Add(Line(kv.Key, s));
+        lines.Sort(string.CompareOrdinal);
+        File.WriteAllLines(FilePath, lines.ToArray());
+    }
+
+    // Tempo até acabar (descarregando) ou até encher (carregando), pela inclinação das últimas leituras
+    public static string Estimate(string id, Reading r) {
+        if (r == null || !r.Ok || r.Charge == Charge.Full) return null;
+        bool chg = r.Charge == Charge.Charging;
+        if (chg && r.Percent >= 100) return null;
+        var l = Get(id);
+        if (l.Count < 2) return null;
+        var last = l[l.Count - 1];
+        if (last.C != chg) return null;
+        var first = last;
+        for (int i = l.Count - 2; i >= 0; i--) {
+            var s = l[i];
+            if (s.C != chg) break;
+            if (first.T - s.T > TimeSpan.FromMinutes(30)) break; // buraco: o dispositivo ficou desligado
+            if (chg ? s.P > first.P + 1 : s.P < first.P - 1) break; // mudou de direção
+            first = s;
+        }
+        double h = (last.T - first.T).TotalHours;
+        int d = chg ? last.P - first.P : first.P - last.P;
+        if (h < 0.33 || d < 3) return null;
+        double rate = d / h; // % por hora
+        double left = chg ? (100 - r.Percent) / rate : r.Percent / rate;
+        return chg ? "cheio em ≈ " + Fmt(left) : "≈ " + Fmt(left) + " restantes";
+    }
+
+    public static string Fmt(double h) {
+        if (h < 1) { int m = Math.Max(5, (int)Math.Round(h * 60 / 5) * 5); return m >= 60 ? "1 h" : m + " min"; }
+        if (h < 10) {
+            int tm = (int)Math.Round(h * 6) * 10; // arredonda para 10 min
+            int hh = tm / 60, mm = tm % 60;
+            return mm == 0 ? hh + " h" : hh + " h " + mm.ToString("00");
+        }
+        if (h < 72) return (int)Math.Round(h) + " h";
+        return (int)Math.Round(h / 24) + " dias";
     }
 }
 
@@ -595,10 +770,17 @@ static class Painter {
 class Flyout : Form {
     public List<DeviceReader> Readers;
     public Dictionary<string, Reading> Last;
+    public HashSet<string> Hidden = new HashSet<string>(); // escondidos pelo menu Dispositivos
     public DateTime Updated;
     public bool Busy;
     public bool Pinned; // fixado: fica na frente de tudo e não some ao clicar em outra janela
-    const int RowH = 74, Pad = 16;
+    public bool HasPos; public Point Pos; // posição escolhida arrastando o painel
+    public event Action PosChanged;
+    const int RowH = 100, Pad = 16;
+    const int HeadH = 46, TRowH = 132, FootH = 62; // layout do tema terminal
+
+    [DllImport("user32.dll")] static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
 
     public Flyout() {
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true;
@@ -607,23 +789,37 @@ class Flyout : Form {
         Font = new Font("Segoe UI", 9f);
         Deactivate += delegate { if (!Pinned) Hide(); };
         KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
+        // arrastar o painel com o botão esquerdo em qualquer ponto dele
+        MouseDown += (s, e) => {
+            if (e.Button != MouseButtons.Left) return;
+            var before = Location;
+            ReleaseCapture();
+            SendMessage(Handle, 0xA1 /* WM_NCLBUTTONDOWN */, new IntPtr(2) /* HTCAPTION */, IntPtr.Zero);
+            if (Location != before) { HasPos = true; Pos = Location; if (PosChanged != null) PosChanged(); }
+        };
     }
-
-    const int HeadH = 46, TRowH = 104, FootH = 62; // layout do tema terminal
 
     // Dispositivo desconectado (leitura sem bateria) some do painel até voltar
     public static bool IsShown(Reading r) { return r == null || r.Ok; }
     public List<DeviceReader> Visibles() {
         var l = new List<DeviceReader>();
-        foreach (var rd in Readers) { Reading r; Last.TryGetValue(rd.Id, out r); if (IsShown(r)) l.Add(rd); }
+        foreach (var rd in Readers) {
+            if (Hidden.Contains(rd.Id)) continue;
+            Reading r; Last.TryGetValue(rd.Id, out r);
+            if (IsShown(r)) l.Add(rd);
+        }
         return l;
     }
 
     void Place(Rectangle wa) {
         int n = Math.Max(1, Visibles().Count); // sem nenhum: uma linha com o aviso
         if (Theme.Current.Terminal) { Width = 380; Height = HeadH + n * TRowH + FootH; }
-        else { Width = 320; Height = Pad * 2 + n * RowH + 28; }
-        Left = wa.Right - Width - 12; Top = wa.Bottom - Height - 12;
+        else { Width = 320; Height = Pad * 2 + n * RowH + 40; }
+        if (HasPos) {
+            var w = Screen.FromPoint(Pos).WorkingArea; // a tela pode ter mudado: mantém o painel dentro dela
+            Left = Math.Max(w.Left, Math.Min(Pos.X, w.Right - Width));
+            Top = Math.Max(w.Top, Math.Min(Pos.Y, w.Bottom - Height));
+        } else { Left = wa.Right - Width - 12; Top = wa.Bottom - Height - 12; }
     }
 
     public void ShowNear() {
@@ -660,6 +856,48 @@ class Flyout : Form {
     }
 
     static readonly Dictionary<string, string> Tags = new Dictionary<string, string> { { "corsair", "áudio" }, { "mouse", "ponteiro" }, { "ds4", "jogo" } };
+    static string TagOf(string id) {
+        string t;
+        if (Tags.TryGetValue(id, out t)) return t;
+        return id.StartsWith(BleReader.Prefix) ? "bluetooth" : null;
+    }
+
+    // Gráfico das últimas 24 h (degraus, com um buraco onde o dispositivo ficou desligado)
+    static readonly TimeSpan Gap = TimeSpan.FromMinutes(30);
+    static float SX(Rectangle b, DateTime now, DateTime t) { return b.Left + (float)(b.Width - (now - t).TotalHours / 24.0 * b.Width); }
+    static float SY(Rectangle b, int p) { return b.Bottom - 1 - (b.Height - 3) * Math.Max(0, Math.Min(100, p)) / 100f; }
+    static void Spark(Graphics g, string id, Reading r, Rectangle box, Color c, Color track) {
+        using (var tb = new SolidBrush(track)) g.FillRectangle(tb, box);
+        var l = History.Get(id);
+        if (l.Count == 0) return;
+        DateTime now = DateTime.Now;
+        var state = g.Save();
+        g.SetClip(box);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var pen = new Pen(c, 1.5f))
+        using (var fill = new SolidBrush(Color.FromArgb(40, c))) {
+            var pts = new List<PointF>();
+            History.Sample prev = null;
+            foreach (var s in l) {
+                if (prev != null && s.T - prev.T > Gap) { Seg(g, pts, box, pen, fill); pts.Clear(); prev = null; }
+                float x = SX(box, now, s.T);
+                if (prev != null) pts.Add(new PointF(x, SY(box, prev.P)));
+                pts.Add(new PointF(x, SY(box, s.P)));
+                prev = s;
+            }
+            if (prev != null && r != null && r.Ok && now - prev.T <= Gap) pts.Add(new PointF(box.Right, SY(box, prev.P)));
+            Seg(g, pts, box, pen, fill);
+        }
+        g.Restore(state);
+    }
+    static void Seg(Graphics g, List<PointF> pts, Rectangle b, Pen pen, Brush fill) {
+        if (pts.Count == 0) return;
+        if (pts.Count == 1) { using (var d = new SolidBrush(pen.Color)) g.FillEllipse(d, pts[0].X - 1.5f, pts[0].Y - 1.5f, 3, 3); return; }
+        var poly = new List<PointF>(pts);
+        poly.Add(new PointF(pts[pts.Count - 1].X, b.Bottom)); poly.Add(new PointF(pts[0].X, b.Bottom));
+        g.FillPolygon(fill, poly.ToArray());
+        g.DrawLines(pen, pts.ToArray());
+    }
 
     // texto com um leve brilho de monitor antigo
     static void Glow(Graphics g, string s, Font f, Color c, float x, float y) {
@@ -697,7 +935,7 @@ class Flyout : Form {
             g.DrawLine(dash, 1, y, Width - 2, y);
             var shown = Visibles();
             if (shown.Count == 0) {
-                using (var b = new SolidBrush(dim)) g.DrawString("Nenhum dispositivo conectado", fName, b, P, y + 44, StringFormat.GenericTypographic);
+                using (var b = new SolidBrush(dim)) g.DrawString("Nenhum dispositivo conectado", fName, b, P, y + 56, StringFormat.GenericTypographic);
                 y += TRowH;
                 g.DrawLine(dash, 1, y, Width - 2, y);
             }
@@ -715,7 +953,8 @@ class Flyout : Form {
                 // status e etiqueta
                 string status = r == null ? "Lendo…" : r.Status;
                 using (var b = new SolidBrush(dim)) g.DrawString(status, fSmall, b, P, y + 52, StringFormat.GenericTypographic);
-                string tag; if (ok && Tags.TryGetValue(rd.Id, out tag))
+                string tag = TagOf(rd.Id);
+                if (ok && tag != null)
                     using (var b = new SolidBrush(t.Accent2)) g.DrawString(" // " + tag, fSmall, b, P + W(g, status, fSmall), y + 52, StringFormat.GenericTypographic);
                 // barra em blocos
                 int bx = P, bw = Width - P * 2, by = y + 76, bh = 13;
@@ -726,13 +965,19 @@ class Flyout : Form {
                 int lit = ok ? (int)Math.Round(n * r.Percent / 100.0) : 0;
                 using (var sb = new SolidBrush(c))
                     for (int i = 0; i < lit; i++) g.FillRectangle(sb, bx + 3 + i * (seg + gap), by + 3, seg, bh - 5);
+                // histórico de 24 h e estimativa
+                Spark(g, rd.Id, r, new Rectangle(bx, y + 99, bw - 160, 20), c, track);
+                string est = History.Estimate(rd.Id, r);
+                string right = est ?? "últimas 24 h";
+                using (var b = new SolidBrush(est != null ? text : dim)) g.DrawString(right, fSmall, b, Width - P - W(g, right, fSmall), y + 102, StringFormat.GenericTypographic);
                 y += TRowH;
                 g.DrawLine(dash, 1, y, Width - 2, y);
             }
             string when = Busy ? "atualizando…" : (Updated == DateTime.MinValue ? "--:--:--" : Updated.ToString("HH:mm:ss"));
-            string pre = "Atualizado às ";
+            string pre = "Atualizado às ", drag = "arraste para mover";
             using (var b = new SolidBrush(dim)) {
                 g.DrawString(pre, fSmall, b, P, y + 14, StringFormat.GenericTypographic);
+                g.DrawString(drag, fSmall, b, Width - P - W(g, drag, fSmall), y + 14, StringFormat.GenericTypographic);
                 g.DrawString("botão direito no ícone = opções", fSmall, b, P, y + 36, StringFormat.GenericTypographic);
             }
             using (var b = new SolidBrush(text)) g.DrawString(when, fSmall, b, P + W(g, pre + "x", fSmall) - W(g, "x", fSmall), y + 14, StringFormat.GenericTypographic);
@@ -744,6 +989,8 @@ class Flyout : Form {
         Color bg = light ? Color.FromArgb(243, 243, 243) : Color.FromArgb(32, 32, 32);
         Color fg = light ? Color.FromArgb(20, 20, 20) : Color.FromArgb(240, 240, 240);
         Color dim = light ? Color.FromArgb(100, 100, 100) : Color.FromArgb(160, 160, 160);
+        Color track = light ? Color.FromArgb(220, 220, 220) : Color.FromArgb(55, 55, 55);
+        Color spark = Color.FromArgb(0, 120, 215);
         var g = e.Graphics; g.Clear(bg);
         g.SmoothingMode = SmoothingMode.AntiAlias; g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         using (var pen = new Pen(light ? Color.FromArgb(210, 210, 210) : Color.FromArgb(60, 60, 60))) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
@@ -754,7 +1001,7 @@ class Flyout : Form {
         using (var bFg = new SolidBrush(fg)) using (var bDim = new SolidBrush(dim)) {
             int y = Pad;
             var shown = Visibles();
-            if (shown.Count == 0) { g.DrawString("Nenhum dispositivo conectado", fName, bDim, Pad, y + 22); y += RowH; }
+            if (shown.Count == 0) { g.DrawString("Nenhum dispositivo conectado", fName, bDim, Pad, y + 36); y += RowH; }
             foreach (var rd in shown) {
                 Reading r; Last.TryGetValue(rd.Id, out r);
                 Color c = Painter.LevelColor(r, light);
@@ -768,13 +1015,63 @@ class Flyout : Form {
                 }
                 // barra
                 int bx = Pad, bw = Width - Pad * 2, by = y + 48;
-                using (var bb = new SolidBrush(light ? Color.FromArgb(220, 220, 220) : Color.FromArgb(55, 55, 55))) g.FillRectangle(bb, bx, by, bw, 6);
+                using (var bb = new SolidBrush(track)) g.FillRectangle(bb, bx, by, bw, 6);
                 if (r != null && r.Ok) using (var bc = new SolidBrush(c)) g.FillRectangle(bc, bx, by, Math.Max(2, bw * r.Percent / 100), 6);
+                // histórico de 24 h e estimativa
+                Spark(g, rd.Id, r, new Rectangle(bx, y + 62, bw - 120, 22), spark, track);
+                string est = History.Estimate(rd.Id, r);
+                string right = est ?? "últimas 24 h";
+                var rs = g.MeasureString(right, fSmall);
+                g.DrawString(right, fSmall, est != null ? bFg : bDim, Width - Pad - rs.Width, y + 66);
                 y += RowH;
             }
             string foot = Busy ? "Atualizando…" : (Updated == DateTime.MinValue ? "" : "Atualizado às " + Updated.ToString("HH:mm:ss"));
-            g.DrawString(foot + "   ·   botão direito no ícone = opções", fSmall, bDim, Pad, Height - Pad - 14);
+            g.DrawString((foot == "" ? "" : foot + "   ·   ") + "arraste para mover", fSmall, bDim, Pad, Height - Pad - 30);
+            g.DrawString("botão direito no ícone = opções", fSmall, bDim, Pad, Height - Pad - 14);
         }
+    }
+}
+
+// ---------------------------------------------------------------- Janela invisível de mensagens
+// Recebe do Windows o aviso de dispositivo conectado/desconectado (WM_DEVICECHANGE) e o atalho global (WM_HOTKEY).
+class MsgWindow : NativeWindow {
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr RegisterDeviceNotification(IntPtr h, ref DEV_BROADCAST_DEVICEINTERFACE f, int flags);
+    [DllImport("user32.dll")] static extern bool UnregisterDeviceNotification(IntPtr h);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr h, int id, int mods, int vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+    [StructLayout(LayoutKind.Sequential)] struct DEV_BROADCAST_DEVICEINTERFACE { public int Size, DeviceType, Reserved; public Guid ClassGuid; public short Name; }
+
+    public event Action DeviceChanged, HotKey;
+    IntPtr notif;
+    bool hot;
+    public bool HotkeyOn { get { return hot; } }
+
+    public MsgWindow() {
+        CreateHandle(new CreateParams());
+        var f = new DEV_BROADCAST_DEVICEINTERFACE(); f.Size = Marshal.SizeOf(f); f.DeviceType = 5; // DBT_DEVTYP_DEVICEINTERFACE
+        notif = RegisterDeviceNotification(Handle, ref f, 4); // DEVICE_NOTIFY_ALL_INTERFACE_CLASSES
+    }
+
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x0219) { // WM_DEVICECHANGE: chegou, saiu, ou a lista de dispositivos mudou
+            long w = m.WParam.ToInt64();
+            if ((w == 0x8000 || w == 0x8004 || w == 0x0007) && DeviceChanged != null) DeviceChanged();
+        } else if (m.Msg == 0x0312 && m.WParam.ToInt64() == 1 && HotKey != null) HotKey();
+        base.WndProc(ref m);
+    }
+
+    // liga/desliga o Ctrl+Alt+B; devolve false se outro programa já usa o atalho
+    public bool SetHotkey(bool on) {
+        if (hot) { UnregisterHotKey(Handle, 1); hot = false; }
+        if (on) hot = RegisterHotKey(Handle, 1, 0x1 | 0x2 | 0x4000 /* ALT | CTRL | NOREPEAT */, (int)Keys.B);
+        return hot == on;
+    }
+
+    public void Close() {
+        SetHotkey(false);
+        if (notif != IntPtr.Zero) UnregisterDeviceNotification(notif);
+        notif = IntPtr.Zero;
+        DestroyHandle();
     }
 }
 
@@ -785,30 +1082,45 @@ class TrayApp : ApplicationContext {
     readonly Dictionary<string, IntPtr> hicons = new Dictionary<string, IntPtr>();
     readonly Dictionary<string, Reading> last = new Dictionary<string, Reading>();
     readonly Dictionary<string, int> alerted = new Dictionary<string, int>();
+    readonly HashSet<string> charging = new HashSet<string>(); // carregando agora, para avisar quando encher
     readonly Settings settings = Settings.Load();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer pinTimer = new System.Windows.Forms.Timer();
+    readonly System.Windows.Forms.Timer devTimer = new System.Windows.Forms.Timer { Interval = 1500 }; // espera o dispositivo terminar de conectar
     readonly Flyout fly = new Flyout();
+    readonly ContextMenuStrip menu;
+    readonly NotifyIcon compact; // modo "um ícone só"
+    readonly MsgWindow msg;
     readonly object hidLock = new object();
-    static readonly int[] Thresholds = { 20, 15, 10, 5 };
+    static readonly int[] Levels = { 30, 20, 15, 10, 5 };  // faixas de aviso de bateria baixa
+    static readonly int[] Starts = { 30, 20, 15, 10, 0 };  // opções "avisar a partir de" (0 = nunca)
     static readonly int[] Intervals = { 10, 30, 60, 120, 300 };
-    bool busy;
+    const string CompactKey = "*compact";
+    bool busy, again;
     int shownCount = -1;
 
     public TrayApp() {
         KeyboardListener.Enabled = true;
         Theme.Current = Theme.Find(settings.Theme);
+        History.Load();
+        SortReaders();
         fly.Readers = readers; fly.Last = last; fly.Pinned = settings.Pinned;
+        fly.Hidden = settings.Hidden; fly.HasPos = settings.HasPos; fly.Pos = settings.Pos;
+        fly.PosChanged += delegate { settings.HasPos = true; settings.Pos = fly.Pos; settings.Save(); };
         var h = fly.Handle; // cria o handle para BeginInvoke
 
-        foreach (var rd in readers) {
-            if (!rd.Supported) continue;
-            var ni = new NotifyIcon { Text = rd.Short + ": lendo…", ContextMenuStrip = BuildMenu(), Visible = true };
-            SetIcon(rd, ni, null);
-            ni.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) { if (fly.Visible) fly.Hide(); else fly.ShowNear(); } };
-            icons[rd.Id] = ni;
-            alerted[rd.Id] = 101;
-        }
+        menu = BuildMenu();
+        compact = new NotifyIcon { ContextMenuStrip = menu };
+        compact.MouseClick += OnClick;
+        foreach (var rd in readers) EnsureIcon(rd);
+        UpdateTray();
+
+        msg = new MsgWindow();
+        msg.DeviceChanged += delegate { devTimer.Stop(); devTimer.Start(); };
+        msg.HotKey += TogglePanel;
+        if (settings.Hotkey && !msg.SetHotkey(true)) Voice.Log("atalho Ctrl+Alt+B já está em uso por outro programa");
+        devTimer.Tick += delegate { devTimer.Stop(); RefreshNow(); };
+
         timer.Interval = settings.Interval * 1000;
         timer.Tick += delegate { RefreshNow(); };
         timer.Start();
@@ -820,9 +1132,89 @@ class TrayApp : ApplicationContext {
         if (settings.Pinned) fly.ShowNear(); // fixado: já abre junto com o programa
     }
 
+    void OnClick(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) TogglePanel(); }
+    void TogglePanel() { if (fly.Visible) fly.Hide(); else fly.ShowNear(); }
+
+    // ordem escolhida em Dispositivos > Mover; os que não estão na lista ficam no fim, na ordem em que apareceram
+    void SortReaders() {
+        var order = settings.Order;
+        var idx = new Dictionary<DeviceReader, int>();
+        for (int i = 0; i < readers.Count; i++) idx[readers[i]] = i;
+        readers.Sort((a, b) => {
+            int ia = order.IndexOf(a.Id), ib = order.IndexOf(b.Id);
+            if (ia < 0) ia = 100000;
+            if (ib < 0) ib = 100000;
+            return ia != ib ? ia.CompareTo(ib) : idx[a].CompareTo(idx[b]);
+        });
+    }
+
+    DeviceReader FindReader(string id) {
+        foreach (var rd in readers) if (rd.Id == id) return rd;
+        return null;
+    }
+
+    NotifyIcon EnsureIcon(DeviceReader rd) {
+        NotifyIcon ni;
+        if (icons.TryGetValue(rd.Id, out ni)) return ni;
+        ni = new NotifyIcon { ContextMenuStrip = menu }; // começa invisível; UpdateTray decide
+        ni.MouseClick += OnClick;
+        icons[rd.Id] = ni;
+        alerted[rd.Id] = 101;
+        Reading r; last.TryGetValue(rd.Id, out r);
+        Draw(rd.Id, ni, r, Tip(rd, r));
+        return ni;
+    }
+
+    static string Tip(DeviceReader rd, Reading r) {
+        if (r == null) return rd.Short + ": lendo…";
+        if (!r.Ok) return rd.Short + ": " + r.Status;
+        string s = rd.Short + ": " + r.Percent + "%" + (r.Charge == Charge.Charging ? " (carregando)" : r.Charge == Charge.Full ? " (cheia)" : "");
+        string est = History.Estimate(rd.Id, r);
+        return est == null ? s : s + "\n" + est;
+    }
+
+    void Draw(string key, NotifyIcon ni, Reading r, string tip) {
+        IntPtr hNew = Painter.MakeIcon(r, Settings.LightTheme);
+        ni.Icon = Icon.FromHandle(hNew);
+        IntPtr old;
+        if (hicons.TryGetValue(key, out old)) Painter.DestroyIcon(old);
+        hicons[key] = hNew;
+        ni.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+    }
+
+    // Mostra um ícone por dispositivo conectado, ou só o ícone compacto (menor bateria)
+    void UpdateTray() {
+        var vis = fly.Visibles();
+        bool useCompact = settings.Compact || vis.Count == 0; // nenhum conectado: um ícone para o menu continuar acessível
+        foreach (var rd in readers) {
+            NotifyIcon ni;
+            if (icons.TryGetValue(rd.Id, out ni)) ni.Visible = !useCompact && vis.Contains(rd);
+        }
+        Reading low = null;
+        var lines = new List<string>();
+        foreach (var rd in vis) {
+            Reading r; last.TryGetValue(rd.Id, out r);
+            if (r == null || !r.Ok) continue;
+            if (low == null || r.Percent < low.Percent) low = r;
+            lines.Add(rd.Short + " " + r.Percent + "%" + (r.Charge == Charge.Charging ? " ↑" : ""));
+        }
+        Draw(CompactKey, compact, low, lines.Count == 0 ? "Nenhum dispositivo conectado" : string.Join("\n", lines.ToArray()));
+        compact.Visible = useCompact;
+    }
+
+    // algo mudou no menu (esconder, mover): refaz bandeja e painel
+    void Changed() {
+        UpdateTray();
+        shownCount = fly.Visibles().Count;
+        fly.Relayout();
+        fly.Invalidate();
+    }
+
     ContextMenuStrip BuildMenu() {
         var m = new ContextMenuStrip();
-        m.Items.Add("Abrir painel", null, delegate { fly.ShowNear(); });
+        var open = new ToolStripMenuItem("Abrir painel");
+        open.Click += delegate { fly.ShowNear(); };
+        m.Items.Add(open);
         m.Items.Add("Atualizar agora", null, delegate { RefreshNow(); });
         var pin = new ToolStripMenuItem("Painel sempre na frente");
         pin.Click += delegate {
@@ -831,6 +1223,9 @@ class TrayApp : ApplicationContext {
             if (settings.Pinned) fly.ShowNear(); else fly.Hide();
         };
         m.Items.Add(pin);
+        var home = new ToolStripMenuItem("Voltar o painel para o canto");
+        home.Click += delegate { settings.HasPos = false; settings.Save(); fly.HasPos = false; fly.Relayout(); };
+        m.Items.Add(home);
         var th = new ToolStripMenuItem("Tema");
         foreach (var t in Theme.All) {
             var tt = t;
@@ -840,6 +1235,13 @@ class TrayApp : ApplicationContext {
         }
         th.DropDownOpening += delegate { for (int i = 0; i < Theme.All.Length; i++) ((ToolStripMenuItem)th.DropDownItems[i]).Checked = Theme.All[i] == Theme.Current; };
         m.Items.Add(th);
+        var dev = new ToolStripMenuItem("Dispositivos");
+        dev.DropDownItems.Add("(nenhum)"); // trocado ao abrir
+        dev.DropDownOpening += delegate { FillDevices(dev); };
+        m.Items.Add(dev);
+        var cp = new ToolStripMenuItem("Um ícone só na bandeja (menor bateria)");
+        cp.Click += delegate { settings.Compact = !settings.Compact; settings.Save(); foreach (var ni in icons.Values) ni.Visible = false; Changed(); };
+        m.Items.Add(cp);
         m.Items.Add(new ToolStripSeparator());
         var iv = new ToolStripMenuItem("Intervalo de atualização");
         foreach (int sec in Intervals) {
@@ -850,21 +1252,82 @@ class TrayApp : ApplicationContext {
         }
         iv.DropDownOpening += delegate { for (int i = 0; i < Intervals.Length; i++) ((ToolStripMenuItem)iv.DropDownItems[i]).Checked = Intervals[i] == settings.Interval; };
         m.Items.Add(iv);
-        var nt = new ToolStripMenuItem("Avisar com bateria baixa (20/15/10/5%)");
+        var nt = new ToolStripMenuItem("Avisar com bateria baixa");
         nt.Click += delegate { settings.Notify = !settings.Notify; settings.Save(); };
         m.Items.Add(nt);
-        var sp = new ToolStripMenuItem("Falar o aviso em voz alta");
+        var fl = new ToolStripMenuItem("Avisar quando terminar de carregar");
+        fl.Click += delegate { settings.NotifyFull = !settings.NotifyFull; settings.Save(); };
+        m.Items.Add(fl);
+        var sp = new ToolStripMenuItem("Falar os avisos em voz alta");
         sp.Click += delegate { settings.Speak = !settings.Speak; settings.Save(); if (settings.Speak) Voice.Say("voz-ligada", "Avisos por voz ligados"); };
         m.Items.Add(sp);
         m.Items.Add("Testar voz do aviso", null, delegate { Voice.LowBattery("Mouse", 20); }); // toca mesmo com a voz desligada
-
+        var hk = new ToolStripMenuItem("Atalho Ctrl+Alt+B abre o painel");
+        hk.Click += delegate {
+            bool want = !msg.HotkeyOn;
+            if (!msg.SetHotkey(want)) {
+                msg.SetHotkey(false); want = false;
+                MessageBox.Show("O atalho Ctrl+Alt+B já está em uso por outro programa.", "BatteryTray");
+            }
+            settings.Hotkey = want; settings.Save();
+        };
+        m.Items.Add(hk);
         var sw = new ToolStripMenuItem("Iniciar com o Windows");
         sw.Click += delegate { try { Settings.StartWithWindows = !Settings.StartWithWindows; } catch (Exception ex) { MessageBox.Show(ex.Message, "BatteryTray"); } };
         m.Items.Add(sw);
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add("Sair", null, delegate { ExitThread(); });
-        m.Opening += delegate { pin.Checked = settings.Pinned; nt.Checked = settings.Notify; sp.Checked = settings.Speak; sw.Checked = Settings.StartWithWindows; };
+        m.Opening += delegate {
+            bool on = msg != null && msg.HotkeyOn;
+            open.Text = on ? "Abrir painel (Ctrl+Alt+B)" : "Abrir painel";
+            pin.Checked = settings.Pinned; home.Enabled = settings.HasPos; cp.Checked = settings.Compact;
+            nt.Checked = settings.Notify; fl.Checked = settings.NotifyFull; sp.Checked = settings.Speak;
+            hk.Checked = on; sw.Checked = Settings.StartWithWindows;
+        };
         return m;
+    }
+
+    // submenu de cada dispositivo: mostrar/esconder, aviso de bateria baixa e ordem
+    void FillDevices(ToolStripMenuItem dev) {
+        dev.DropDownItems.Clear();
+        for (int i = 0; i < readers.Count; i++) {
+            var rd = readers[i]; int idx = i;
+            Reading r; last.TryGetValue(rd.Id, out r);
+            var it = new ToolStripMenuItem(rd.Name + (r == null ? "" : r.Ok ? " (" + r.Percent + "%)" : " (desconectado)"));
+            var show = new ToolStripMenuItem("Mostrar na bandeja e no painel") { Checked = !settings.Hidden.Contains(rd.Id) };
+            show.Click += delegate {
+                if (!settings.Hidden.Remove(rd.Id)) settings.Hidden.Add(rd.Id);
+                settings.Save(); Changed();
+            };
+            it.DropDownItems.Add(show);
+            var al = new ToolStripMenuItem("Avisar com bateria baixa a partir de");
+            foreach (int st in Starts) {
+                int v = st;
+                var a = new ToolStripMenuItem(v == 0 ? "Nunca" : v + "%") { Checked = settings.AlertStart(rd.Id) == v };
+                a.Click += delegate { if (v == 20) settings.Alert.Remove(rd.Id); else settings.Alert[rd.Id] = v; settings.Save(); };
+                al.DropDownItems.Add(a);
+            }
+            it.DropDownItems.Add(al);
+            it.DropDownItems.Add(new ToolStripSeparator());
+            var up = new ToolStripMenuItem("Mover para cima") { Enabled = i > 0 };
+            up.Click += delegate { MoveReader(idx, -1); };
+            it.DropDownItems.Add(up);
+            var down = new ToolStripMenuItem("Mover para baixo") { Enabled = i < readers.Count - 1 };
+            down.Click += delegate { MoveReader(idx, 1); };
+            it.DropDownItems.Add(down);
+            dev.DropDownItems.Add(it);
+        }
+    }
+
+    void MoveReader(int i, int dir) {
+        int j = i + dir;
+        if (j < 0 || j >= readers.Count) return;
+        var t = readers[i]; readers[i] = readers[j]; readers[j] = t;
+        settings.Order.Clear();
+        foreach (var rd in readers) settings.Order.Add(rd.Id);
+        settings.Save();
+        foreach (var ni in icons.Values) ni.Visible = false; // reaparecem na ordem nova
+        Changed();
     }
 
     void ApplyTheme() {
@@ -873,78 +1336,108 @@ class TrayApp : ApplicationContext {
             NotifyIcon ni; Reading r;
             if (!icons.TryGetValue(rd.Id, out ni)) continue;
             last.TryGetValue(rd.Id, out r);
-            SetIcon(rd, ni, r);
+            Draw(rd.Id, ni, r, Tip(rd, r));
         }
+        UpdateTray();
         if (fly.Visible) fly.ShowNear(); // refaz o tamanho do painel
     }
 
-    void SetIcon(DeviceReader rd, NotifyIcon ni, Reading r) {
-        IntPtr hNew = Painter.MakeIcon(r, Settings.LightTheme);
-        ni.Icon = Icon.FromHandle(hNew);
-        IntPtr old;
-        if (hicons.TryGetValue(rd.Id, out old)) Painter.DestroyIcon(old);
-        hicons[rd.Id] = hNew;
-        string tip = rd.Short + ": " + (r == null ? "lendo…" : r.Ok ? r.Percent + "%" + (r.Charge == Charge.Charging ? " (carregando)" : r.Charge == Charge.Full ? " (cheia)" : "") : r.Status);
-        ni.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
-    }
-
     void RefreshNow() {
-        if (busy) return;
-        busy = true; fly.Busy = true; fly.Invalidate();
+        if (busy) { again = true; return; } // chegou um pedido no meio de uma leitura: lê de novo no fim
+        busy = true; again = false; fly.Busy = true; fly.Invalidate();
+        var list = new List<DeviceReader>(readers);
         ThreadPool.QueueUserWorkItem(delegate {
             var res = new Dictionary<string, Reading>();
+            List<BleBattery.Info> found;
             lock (hidLock) {
-                foreach (var rd in readers) {
-                    try { res[rd.Id] = rd.Read(); }
+                try { found = BleBattery.All(); } catch { found = new List<BleBattery.Info>(); }
+                foreach (var rd in list) {
+                    try { var br = rd as BleReader; res[rd.Id] = br != null ? br.From(found) : rd.Read(); }
                     catch (Exception ex) { res[rd.Id] = new Reading { Status = "Erro: " + ex.Message }; }
                 }
             }
-            try { fly.BeginInvoke((MethodInvoker)delegate { Apply(res); }); } catch { }
+            try { fly.BeginInvoke((MethodInvoker)delegate { Apply(res, found); }); } catch { }
         });
     }
 
-    void Apply(Dictionary<string, Reading> res) {
+    void Apply(Dictionary<string, Reading> res, List<BleBattery.Info> found) {
         busy = false; fly.Busy = false; fly.Updated = DateTime.Now;
-        foreach (var rd in readers) {
-            Reading r = res[rd.Id];
-            last[rd.Id] = r;
-            NotifyIcon ni;
-            if (!icons.TryGetValue(rd.Id, out ni)) continue;
-            SetIcon(rd, ni, r);
-            ni.Visible = Flyout.IsShown(r); // desconectado: o ícone some até voltar
-            // avisos: uma vez por faixa, nunca carregando; "sem leitura" não dispara
-            if (!r.Ok) continue;
-            if (r.Charge == Charge.Charging || r.Charge == Charge.Full || r.Percent > Thresholds[0] + 5) {
-                if (alerted[rd.Id] != 101) Voice.Log(rd.Short + ": avisos zerados (" + r.Percent + "%, " + r.Charge + ")");
-                alerted[rd.Id] = 101; continue;
-            }
-            int hit = 101;
-            foreach (int t in Thresholds) if (r.Percent <= t) hit = t;
-            if (hit < alerted[rd.Id]) {
-                alerted[rd.Id] = hit;
-                Voice.Log(rd.Short + ": aviso da faixa " + hit + "% (leitura " + r.Percent + "%, " + r.Charge + ")");
-                if (settings.Notify) ni.ShowBalloonTip(8000, "Bateria baixa: " + rd.Short, rd.Name + " está com " + r.Percent + "%. Hora de carregar.", hit <= 10 ? ToolTipIcon.Error : ToolTipIcon.Warning);
-                if (settings.Speak) Voice.LowBattery(rd.Short, r.Percent);
-            }
+        // dispositivos Bluetooth LE novos que informam bateria
+        bool added = false;
+        foreach (var b in found) {
+            if (b.Percent < 0 || b.Id == "" || BleReader.Excluded(b.Name)) continue;
+            string id = BleReader.Prefix + b.Id;
+            if (FindReader(id) != null) continue;
+            readers.Add(new BleReader(b));
+            res[id] = BleReader.ToReading(b);
+            added = true;
         }
-        // todos desconectados: mantém um ícone para o menu continuar acessível
-        bool any = false;
-        foreach (var ni in icons.Values) if (ni.Visible) any = true;
-        if (!any) foreach (var rd in readers) {
-            NotifyIcon ni;
-            if (!icons.TryGetValue(rd.Id, out ni)) continue;
-            ni.Text = "Nenhum dispositivo conectado";
-            ni.Visible = true;
-            break;
+        if (added) SortReaders();
+        foreach (var rd in readers) {
+            Reading r;
+            if (!res.TryGetValue(rd.Id, out r)) continue;
+            last[rd.Id] = r;
+            History.Add(rd.Id, r);
+            Draw(rd.Id, EnsureIcon(rd), r, Tip(rd, r));
+        }
+        if (added) foreach (var ni in icons.Values) ni.Visible = false; // reaparecem na ordem certa
+        UpdateTray();
+        foreach (var rd in readers) {
+            Reading r;
+            if (res.TryGetValue(rd.Id, out r) && r.Ok) Alerts(rd, r);
         }
         int count = fly.Visibles().Count;
         if (count != shownCount) { shownCount = count; fly.Relayout(); }
         else if (fly.Visible) fly.Invalidate();
+        if (again) RefreshNow();
+    }
+
+    // ícone onde mostrar o balão: o do próprio dispositivo, ou o que estiver na bandeja
+    NotifyIcon IconFor(DeviceReader rd) {
+        NotifyIcon ni;
+        if (icons.TryGetValue(rd.Id, out ni) && ni.Visible) return ni;
+        if (compact.Visible) return compact;
+        foreach (var x in icons.Values) if (x.Visible) return x;
+        return null;
+    }
+
+    void Alerts(DeviceReader rd, Reading r) {
+        NotifyIcon ni = IconFor(rd);
+        // carga completa: só depois de ter sido visto carregando
+        bool full = r.Charge == Charge.Full || (r.Charge == Charge.Charging && r.Percent >= 100);
+        if (full) {
+            if (charging.Remove(rd.Id)) {
+                Voice.Log(rd.Short + ": carga completa (" + r.Percent + "%, " + r.Charge + ")");
+                if (settings.NotifyFull) {
+                    if (ni != null) ni.ShowBalloonTip(8000, "Carga completa: " + rd.Short, rd.Name + " chegou a 100%. Pode tirar do cabo.", ToolTipIcon.Info);
+                    if (settings.Speak) Voice.Full(rd.Short);
+                }
+            }
+        } else if (r.Charge == Charge.Charging && r.Percent <= 95) charging.Add(rd.Id); // <= 95: evita repetir se oscilar 99/100
+        else if (r.Charge == Charge.Discharging) charging.Remove(rd.Id);
+
+        // bateria baixa: uma vez por faixa, nunca carregando; "sem leitura" não dispara
+        int start = settings.AlertStart(rd.Id);
+        int prev; if (!alerted.TryGetValue(rd.Id, out prev)) prev = 101;
+        if (start <= 0 || r.Charge == Charge.Charging || r.Charge == Charge.Full || r.Percent > start + 5) {
+            if (prev != 101) Voice.Log(rd.Short + ": avisos zerados (" + r.Percent + "%, " + r.Charge + ")");
+            alerted[rd.Id] = 101; return;
+        }
+        int hit = 101;
+        foreach (int t in Levels) if (t <= start && r.Percent <= t) hit = t;
+        if (hit < prev) {
+            alerted[rd.Id] = hit;
+            Voice.Log(rd.Short + ": aviso da faixa " + hit + "% (leitura " + r.Percent + "%, " + r.Charge + ")");
+            if (settings.Notify && ni != null) ni.ShowBalloonTip(8000, "Bateria baixa: " + rd.Short, rd.Name + " está com " + r.Percent + "%. Hora de carregar.", hit <= 10 ? ToolTipIcon.Error : ToolTipIcon.Warning);
+            if (settings.Speak) Voice.LowBattery(rd.Short, r.Percent);
+        }
     }
 
     protected override void ExitThreadCore() {
-        timer.Stop(); pinTimer.Stop();
+        timer.Stop(); pinTimer.Stop(); devTimer.Stop();
+        msg.Close();
         foreach (var ni in icons.Values) { ni.Visible = false; ni.Dispose(); }
+        compact.Visible = false; compact.Dispose();
         foreach (var h in hicons.Values) Painter.DestroyIcon(h);
         fly.Dispose();
         base.ExitThreadCore();
@@ -960,6 +1453,9 @@ static class Program {
                 try { r = rd.Read(); } catch (Exception ex) { r = new Reading { Status = "Erro: " + ex.Message }; }
                 Console.WriteLine(rd.Name + ": " + (r.Ok ? r.Percent + "% (" + r.Charge + ") " : "") + r.Status);
             }
+            foreach (var b in BleBattery.All())
+                if (b.Percent >= 0 && !BleReader.Excluded(b.Name))
+                    Console.WriteLine("Bluetooth " + b.Name + ": " + b.Percent + "% (" + (b.Connected ? "conectado" : "desconectado") + ")");
             return;
         }
         if (args.Length > 0 && args[0] == "--test-voice") {
@@ -978,4 +1474,3 @@ static class Program {
     }
 }
 }
-
