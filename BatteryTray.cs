@@ -687,7 +687,7 @@ static class History {
 
 // ---------------------------------------------------------------- Temas
 // "classico" segue o claro/escuro do Windows; os "terminal" mudam só a cor;
-// os demais (vidro, flutuante, neon, lcd, aneis, pastel, synthwave) têm desenho próprio.
+// os demais (vidro, flutuante, neon, aneis, pastel, synthwave, retro95, caderno, pixel, hud, pilhas) têm desenho próprio.
 class Theme {
     public readonly string Key, Label, Kind;
     public readonly Color Accent, Accent2; // cor principal e a de destaque (ex.: "// áudio")
@@ -705,10 +705,14 @@ class Theme {
         new Theme("vidro",     "Vidro (acrílico)",      Color.FromArgb(240, 244, 255), Color.FromArgb(150, 200, 255), "vidro"),
         new Theme("flutuante", "Flutuante (sem fundo)", Color.White,                   Color.FromArgb(200, 230, 255), "flutuante"),
         new Theme("neon",      "Neon cyberpunk",        Color.FromArgb(33, 243, 255),  Color.FromArgb(255, 43, 214),  "neon"),
-        new Theme("lcd",       "LCD retrô",             Color.FromArgb(15, 56, 15),    Color.FromArgb(48, 98, 48),    "lcd"),
         new Theme("aneis",     "Anéis",                 Color.White,                   Color.FromArgb(200, 230, 255), "aneis"),
         new Theme("pastel",    "Pastel claro",          Color.FromArgb(181, 157, 219), Color.FromArgb(244, 167, 185), "pastel"),
         new Theme("synthwave", "Synthwave",             Color.FromArgb(255, 95, 162),  Color.FromArgb(255, 179, 107), "synthwave"),
+        new Theme("retro95",   "Retrô 95",              Color.FromArgb(0, 0, 128),     Color.FromArgb(0, 128, 128),   "retro95"),
+        new Theme("caderno",   "Caderno",               Color.FromArgb(40, 80, 190),   Color.FromArgb(230, 180, 40),  "caderno"),
+        new Theme("pixel",     "Pixel 8-bit",           Color.FromArgb(255, 214, 10),  Color.FromArgb(255, 59, 92),   "pixel"),
+        new Theme("hud",       "HUD (sem fundo)",       Color.FromArgb(95, 243, 255),  Color.FromArgb(110, 255, 160), "hud"),
+        new Theme("pilhas",    "Pilhas",                Color.FromArgb(61, 220, 132),  Color.FromArgb(246, 195, 67),  "pilhas"),
     };
     public static Theme Current = All[0];
     public bool Terminal { get { return Kind == "terminal"; } }
@@ -718,7 +722,9 @@ class Theme {
         get {
             switch (Key) {
                 case "vermelho": case "synthwave": return Color.FromArgb(255, 190, 0);
-                case "lcd": return Color.FromArgb(170, 30, 20);
+                case "retro95": return Color.FromArgb(200, 0, 0);
+                case "caderno": return Color.FromArgb(210, 40, 40);
+                case "pilhas": return Color.FromArgb(255, 82, 82);
                 case "pastel": return Color.FromArgb(226, 80, 90);
                 default: return Color.FromArgb(255, 70, 70);
             }
@@ -759,8 +765,7 @@ static class Painter {
         if (!t.Classic) { // temas novos: cor do ícone da bandeja
             if (r == null || !r.Ok) return Color.FromArgb(140, 140, 140);
             if (r.Percent <= 20 && r.Charge != Charge.Charging && r.Charge != Charge.Full) return t.Low;
-            if (t.Kind == "lcd") return Color.FromArgb(155, 188, 15);
-            if (t.Kind == "neon" || t.Kind == "pastel" || t.Kind == "synthwave") return t.Accent;
+            if (t.Kind == "neon" || t.Kind == "pastel" || t.Kind == "synthwave" || t.Kind == "pixel" || t.Kind == "hud" || t.Kind == "pilhas") return t.Accent;
             return light ? Color.FromArgb(20, 20, 20) : Color.White;
         }
         if (r == null || !r.Ok) return Color.FromArgb(140, 140, 140);
@@ -844,6 +849,7 @@ class Flyout : Form {
         if (t.Terminal) { Width = 380; Height = HeadH + n * TRowH + FootH; }
         else if (t.Classic) { Width = 320; Height = Pad * 2 + n * RowH + 40; }
         else if (t.Kind == "aneis") { Width = n * RingW + 24; Height = RingH; }
+        else if (t.Kind == "pilhas") { Width = Math.Max(220, n * PileW + 32); Height = PileH; }
         else { int m = Inset(t); Width = CardW + m * 2; Height = m * 2 + CHeadH + n * CRowH + CFootH; }
         if (HasPos) {
             var w = Screen.FromPoint(Pos).WorkingArea; // a tela pode ter mudado: mantém o painel dentro dela
@@ -935,6 +941,7 @@ class Flyout : Form {
             if (t.Terminal) PaintTerminal(g, t);
             else if (t.Classic) PaintClassic(g);
             else if (t.Kind == "aneis") PaintRings(g, t);
+            else if (t.Kind == "pilhas") PaintPiles(g, t);
             else PaintCard(g, t);
         }
         return bmp;
@@ -1155,8 +1162,12 @@ class Flyout : Form {
     }
 
     // ------------------------------------------------ temas novos
-    const int CardW = 340, CHeadH = 44, CRowH = 78, CFootH = 34; // cartão (vidro, flutuante, neon, lcd, pastel, synthwave)
+    const int CardW = 340, CHeadH = 44, CRowH = 78, CFootH = 34; // cartão (vidro, flutuante, neon, pastel, synthwave, retro95, caderno, pixel, hud)
     const int RingW = 124, RingH = 162;                          // anéis
+    const int PileW = 84, PileH = 212;                           // pilhas
+    static readonly Color[] RingColors = {
+        Color.FromArgb(95, 200, 255), Color.FromArgb(190, 150, 255), Color.FromArgb(100, 230, 170),
+        Color.FromArgb(255, 196, 100), Color.FromArgb(255, 130, 190) };
     static readonly Color[] Pastels = {
         Color.FromArgb(181, 157, 219), Color.FromArgb(244, 167, 185), Color.FromArgb(159, 216, 195),
         Color.FromArgb(250, 200, 150), Color.FromArgb(150, 195, 240) };
@@ -1214,16 +1225,79 @@ class Flyout : Form {
         while (s.Length > 1 && W(g, s + "…", f) > w) s = s.Substring(0, s.Length - 1);
         return s.TrimEnd() + "…";
     }
+    static bool IsCharging(Reading r) { return r != null && r.Ok && (r.Charge == Charge.Charging || r.Charge == Charge.Full); }
+    // texto simples centrado horizontalmente em cx
+    static void TxtC(Graphics g, string s, Font f, Color c, float cx, float y) {
+        using (var b = new SolidBrush(c)) g.DrawString(s, f, b, cx - W(g, s, f) / 2, y, StringFormat.GenericTypographic);
+    }
+    // raio de "carregando" desenhado à mão (a fonte pode não ter o caractere)
+    static void Bolt(Graphics g, float cx, float cy, float s, Color c) {
+        var pts = new[] { new PointF(1.5f, -7), new PointF(-4.5f, 1), new PointF(-0.5f, 1), new PointF(-1.5f, 7), new PointF(4.5f, -1.5f), new PointF(0.5f, -1.5f) };
+        for (int i = 0; i < pts.Length; i++) pts[i] = new PointF(cx + pts[i].X * s, cy + pts[i].Y * s);
+        using (var pen = new Pen(Color.FromArgb(170, 0, 0, 0), 2.5f) { LineJoin = LineJoin.Round }) g.DrawPolygon(pen, pts);
+        using (var b = new SolidBrush(c)) g.FillPolygon(b, pts);
+    }
+    // borda 3D do Windows 95: em relevo ou afundada
+    static void Bevel(Graphics g, Rectangle r, bool sunken) {
+        Color a = sunken ? Color.FromArgb(128, 128, 128) : Color.White;    // cima/esquerda
+        Color b = sunken ? Color.White : Color.Black;                      // baixo/direita
+        Color c = sunken ? Color.Black : Color.FromArgb(128, 128, 128);    // linha de dentro
+        int x = r.X, y = r.Y, R = r.Right - 1, B = r.Bottom - 1;
+        using (var p = new Pen(a)) { g.DrawLine(p, x, y, R, y); g.DrawLine(p, x, y, x, B); }
+        using (var p = new Pen(b)) { g.DrawLine(p, x, B, R, B); g.DrawLine(p, R, y, R, B); }
+        using (var p = new Pen(c)) {
+            if (sunken) { g.DrawLine(p, x + 1, y + 1, R - 1, y + 1); g.DrawLine(p, x + 1, y + 1, x + 1, B - 1); }
+            else { g.DrawLine(p, x + 1, B - 1, R - 1, B - 1); g.DrawLine(p, R - 1, y + 1, R - 1, B - 1); }
+        }
+    }
+    static readonly string[] Heart = { ".XX.XX.", "XXXXXXX", "XXXXXXX", ".XXXXX.", "..XXX..", "...X..." };
     static bool IsLow(Reading r) { return r != null && r.Ok && r.Percent <= 20 && r.Charge != Charge.Charging && r.Charge != Charge.Full; }
 
     static void Bar(Graphics g, string k, RectangleF r, int p, Color c, Color track, Theme t) {
         p = Math.Max(0, Math.Min(100, p));
-        if (k == "lcd") { // blocos, como numa tela de LCD
-            using (var b = new SolidBrush(track)) g.FillRectangle(b, r);
+        if (k == "retro95") { // barra de progresso afundada, com blocos
+            var ri = Rectangle.Round(r);
+            using (var b = new SolidBrush(track)) g.FillRectangle(b, ri);
+            Bevel(g, ri, true);
+            var inner = new RectangleF(ri.X + 3, ri.Y + 3, ri.Width - 6, ri.Height - 6);
             const float seg = 8, gap = 2;
-            int n = (int)((r.Width + gap) / (seg + gap));
+            int n = (int)((inner.Width + gap) / (seg + gap));
             int lit = (int)Math.Round(n * p / 100.0);
-            using (var b = new SolidBrush(c)) for (int i = 0; i < lit; i++) g.FillRectangle(b, r.X + i * (seg + gap), r.Y, seg, r.Height);
+            using (var b = new SolidBrush(c)) for (int i = 0; i < lit; i++) g.FillRectangle(b, inner.X + i * (seg + gap), inner.Y, seg, inner.Height);
+            return;
+        }
+        if (k == "caderno") { // caixinha a caneta, pintada com marca-texto e hachura
+            float fw = r.Width * p / 100f;
+            if (fw > 0) {
+                using (var b = new SolidBrush(Color.FromArgb(70, c))) g.FillRectangle(b, r.X, r.Y, fw, r.Height);
+                using (var b = new HatchBrush(HatchStyle.WideUpwardDiagonal, c, Color.Transparent)) g.FillRectangle(b, r.X, r.Y, fw, r.Height);
+            }
+            using (var pen = new Pen(Color.FromArgb(30, 45, 110), 1.3f)) g.DrawRectangle(pen, r.X, r.Y, r.Width, r.Height);
+            return;
+        }
+        if (k == "pixel") { // 5 corações, cada um vale 20%
+            const int s = 3;
+            using (var on = new SolidBrush(t.Accent2)) using (var off = new SolidBrush(track))
+                for (int h = 0; h < 5; h++) {
+                    int lit = p >= (h + 1) * 20 ? 7 : (p >= h * 20 + 10 || (h == 0 && p > 0)) ? 4 : 0; // colunas acesas
+                    float hx = r.X + h * (7 * s + 6);
+                    for (int yy = 0; yy < Heart.Length; yy++)
+                        for (int xx = 0; xx < 7; xx++)
+                            if (Heart[yy][xx] == 'X') g.FillRectangle(xx < lit ? on : off, hx + xx * s, r.Y + yy * s, s, s);
+                }
+            return;
+        }
+        if (k == "hud") { // segmentos, com contorno escuro para ler sobre qualquer fundo
+            const int n = 20; const float gap = 2;
+            float sw = (r.Width - gap * (n - 1)) / n;
+            int lit = (int)Math.Round(n * p / 100.0);
+            using (var dark = new Pen(Color.FromArgb(150, 0, 0, 0), 2.5f))
+            using (var on = new SolidBrush(c)) using (var off = new SolidBrush(Color.FromArgb(60, c)))
+                for (int i = 0; i < n; i++) {
+                    var sr = new RectangleF(r.X + i * (sw + gap), r.Y, sw, r.Height);
+                    g.DrawRectangle(dark, sr.X, sr.Y, sr.Width, sr.Height);
+                    g.FillRectangle(i < lit ? on : off, sr);
+                }
             return;
         }
         float rad = r.Height / 2;
@@ -1268,12 +1342,60 @@ class Flyout : Form {
                 text = t.Accent; dim = Theme.Mix(Color.FromArgb(11, 6, 20), t.Accent, 0.6); track = Color.FromArgb(32, 22, 52);
                 font = Theme.Mono; mode = 2; upper = true; head = "// BATTERY_SYS"; headC = t.Accent2;
                 break;
-            case "lcd":
-                using (var b = new SolidBrush(Color.FromArgb(59, 74, 18))) FillRound(g, b, card, 12);
-                using (var b = new SolidBrush(Color.FromArgb(155, 188, 15))) FillRound(g, b, RectangleF.Inflate(card, -9, -9), 4);
-                text = t.Accent; dim = t.Accent2; track = Color.FromArgb(139, 172, 15);
-                font = Theme.Mono; upper = true; pct = false; pad = 24; head = "BATTERY"; headC = text;
+            case "retro95": {
+                g.SmoothingMode = SmoothingMode.None; // bordas de 1 pixel, sem suavizar
+                using (var b = new SolidBrush(Color.FromArgb(192, 192, 192))) g.FillRectangle(b, card);
+                Bevel(g, new Rectangle(0, 0, Width, Height), false);
+                var tb = new Rectangle(4, 4, Width - 8, 20);
+                using (var b = new LinearGradientBrush(tb, Color.FromArgb(0, 0, 128), Color.FromArgb(16, 132, 208), 0f)) g.FillRectangle(b, tb);
+                var xb = new Rectangle(Width - 24, 7, 16, 14);
+                using (var b = new SolidBrush(Color.FromArgb(192, 192, 192))) g.FillRectangle(b, xb);
+                Bevel(g, xb, false);
+                using (var pen = new Pen(Color.Black, 2f)) {
+                    g.DrawLine(pen, xb.X + 4, xb.Y + 3, xb.Right - 6, xb.Bottom - 5);
+                    g.DrawLine(pen, xb.Right - 6, xb.Y + 3, xb.X + 4, xb.Bottom - 5);
+                }
+                var sb = new Rectangle(6, Height - CFootH + 4, Width - 12, 24); // barra de status
+                Bevel(g, sb, true);
+                text = Color.Black; dim = Color.FromArgb(60, 60, 60); track = Color.White;
+                font = "Tahoma"; pad = 14; head = "Baterias"; headC = Color.White;
                 break;
+            }
+            case "caderno":
+                using (var b = new SolidBrush(Color.FromArgb(253, 251, 243))) FillRound(g, b, card, 6);
+                using (var pen = new Pen(Color.FromArgb(190, 210, 236))) for (float ly = CHeadH - 4; ly < Height - 6; ly += 22) g.DrawLine(pen, 4, ly, Width - 4, ly);
+                using (var pen = new Pen(Color.FromArgb(235, 140, 140), 1.5f)) g.DrawLine(pen, 34, 2, 34, Height - 2);
+                using (var pen = new Pen(Color.FromArgb(225, 215, 190))) using (var p = Round(new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), 6)) g.DrawPath(pen, p);
+                // escrita levemente torta, como feita à mão (o papel fica reto)
+                g.TranslateTransform(Width / 2f, Height / 2f); g.RotateTransform(-0.8f); g.TranslateTransform(-Width / 2f, -Height / 2f);
+                text = Color.FromArgb(30, 45, 110); dim = Color.FromArgb(95, 108, 150); track = Color.Empty;
+                font = "Segoe Print"; head = "Baterias"; headC = text;
+                break;
+            case "pixel":
+                using (var b = new SolidBrush(Color.FromArgb(26, 16, 40))) g.FillRectangle(b, 3, 3, Width - 6, Height - 6);
+                using (var b = new SolidBrush(Color.White)) { // borda de pixels, sem os cantos
+                    g.FillRectangle(b, 3, 0, Width - 6, 3); g.FillRectangle(b, 3, Height - 3, Width - 6, 3);
+                    g.FillRectangle(b, 0, 3, 3, Height - 6); g.FillRectangle(b, Width - 3, 3, 3, Height - 6);
+                }
+                g.SmoothingMode = SmoothingMode.None;
+                g.TextRenderingHint = TextRenderingHint.SingleBitPerPixelGridFit; // letras serrilhadas, de videogame
+                text = Color.White; dim = Color.FromArgb(160, 150, 190); track = Color.FromArgb(68, 68, 68);
+                font = Theme.Mono; upper = true; head = "BATERIAS"; headC = t.Accent;
+                break;
+            case "hud": {
+                using (var b = new SolidBrush(Color.FromArgb(1, 0, 0, 0))) g.FillRectangle(b, card); // clicável
+                var q = RectangleF.Inflate(card, -3, -3); const float L = 18;
+                var corners = new[] {
+                    new[] { new PointF(q.X, q.Y + L), new PointF(q.X, q.Y), new PointF(q.X + L, q.Y) },
+                    new[] { new PointF(q.Right - L, q.Y), new PointF(q.Right, q.Y), new PointF(q.Right, q.Y + L) },
+                    new[] { new PointF(q.X, q.Bottom - L), new PointF(q.X, q.Bottom), new PointF(q.X + L, q.Bottom) },
+                    new[] { new PointF(q.Right - L, q.Bottom), new PointF(q.Right, q.Bottom), new PointF(q.Right, q.Bottom - L) } };
+                using (var dark = new Pen(Color.FromArgb(150, 0, 0, 0), 5f)) using (var pen = new Pen(t.Accent, 2f))
+                    foreach (var cs in corners) { g.DrawLines(dark, cs); g.DrawLines(pen, cs); }
+                text = t.Accent; dim = Color.FromArgb(190, 238, 246); track = Color.Empty;
+                font = Theme.Mono; mode = 1; upper = true; head = "// ENERGIA"; headC = t.Accent;
+                break;
+            }
             case "pastel":
                 using (var b = new SolidBrush(Color.FromArgb(253, 246, 238))) FillRound(g, b, card, 18);
                 using (var pen = new Pen(Color.FromArgb(236, 224, 214))) using (var p = Round(new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), 18)) g.DrawPath(pen, p);
@@ -1293,40 +1415,58 @@ class Flyout : Form {
                 break;
         }
         bool seg = font == "Segoe UI";
-        float x0 = m + pad, x1 = Width - m - pad;
+        float x0 = m + pad + (k == "caderno" ? 22 : 0), x1 = Width - m - pad;
+        float big = k == "caderno" ? 16f : k == "pixel" ? 17f : 20f;
+        string lowMsg = null; int lowest = 101;
         using (var fHead = new Font(font, 9.5f, FontStyle.Bold))
         using (var fName = new Font(seg ? "Segoe UI Semibold" : font, 10f, seg ? FontStyle.Regular : FontStyle.Bold))
-        using (var fBig = new Font(font, 20f, FontStyle.Bold))
+        using (var fBig = new Font(font, big, FontStyle.Bold))
         using (var fPct = new Font(font, 10f, FontStyle.Bold))
         using (var fSmall = new Font(font, 8.5f)) {
-            Txt(g, head, fHead, headC, x0, m + 16, mode);
-            if (Busy) { string l = "lendo…"; Txt(g, l, fSmall, dim, x1 - W(g, l, fSmall), m + 17, mode); }
+            if (k == "retro95") {
+                Txt(g, head, fHead, headC, 9, 7, 0);
+                if (Busy) { string l = "lendo…"; Txt(g, l, fSmall, Color.White, Width - 30 - W(g, l, fSmall), 8, 0); }
+            } else {
+                Txt(g, head, fHead, headC, x0, m + 16, mode);
+                if (Busy) { string l = "lendo…"; Txt(g, l, fSmall, dim, x1 - W(g, l, fSmall), m + 17, mode); }
+            }
             float y = m + CHeadH;
             var shown = Visibles();
             if (shown.Count == 0) Txt(g, "Nenhum dispositivo conectado", fName, dim, x0, y + 28, mode);
             for (int i = 0; i < shown.Count; i++) {
                 var rd = shown[i];
                 Reading r; Last.TryGetValue(rd.Id, out r);
-                bool ok = r != null && r.Ok, low = IsLow(r);
+                bool ok = r != null && r.Ok, low = IsLow(r), chg = IsCharging(r);
                 Color c = k == "pastel" ? Pastels[i % Pastels.Length] : (k == "neon" && i % 2 == 1) ? t.Accent2 : t.Accent;
+                if (k == "hud" && chg) c = t.Accent2;
                 if (low) c = t.Low;
-                Color numC = low ? t.Low : (k == "neon" ? c : text);
+                if (low && r.Percent < lowest) { lowest = r.Percent; lowMsg = "LOW BATTERY! " + r.Percent + "%"; }
+                Color numC = low ? t.Low : (k == "neon" || k == "hud" ? c : text);
                 string num = ok ? r.Percent.ToString() : "--";
                 float wp = pct ? W(g, "%", fPct) : 0, wn = W(g, num, fBig), nx = x1 - wp - wn;
-                Txt(g, Fit(g, upper ? rd.Name.ToUpper() : rd.Name, fName, nx - x0 - 10), fName, text, x0, y + 8, mode);
+                string nm = upper ? rd.Name.ToUpper() : rd.Name;
+                if (k == "hud" && chg) nm = "▲ " + nm;
+                Txt(g, Fit(g, nm, fName, nx - x0 - 10), fName, k == "hud" && chg ? c : text, x0, y + 8, mode);
                 Txt(g, num, fBig, numC, nx, y, mode);
                 if (pct) Txt(g, "%", fPct, numC, nx + wn + 1, y + 14, mode);
+                if (k == "caderno" && low) // circulado a caneta vermelha
+                    using (var pen = new Pen(t.Low, 1.8f)) g.DrawEllipse(pen, nx - 9, y - 3, wn + wp + 18, 36);
                 string status = r == null ? "Lendo…" : r.Status;
                 string est = History.Estimate(rd.Id, r);
                 if (est != null) status += " · " + est;
                 Txt(g, Fit(g, status, fSmall, x1 - x0), fSmall, dim, x0, y + 32, mode);
-                Bar(g, k, new RectangleF(x0, y + 54, x1 - x0, k == "lcd" ? 10 : 8), ok ? r.Percent : 0, c, track, t);
+                float bh = k == "retro95" ? 14 : k == "pixel" ? 18 : k == "hud" ? 9 : k == "caderno" ? 10 : 8;
+                Bar(g, k, new RectangleF(x0, y + (k == "pixel" ? 50 : 54), x1 - x0, bh), ok ? r.Percent : 0, c, track, t);
                 y += CRowH;
             }
             string when = Busy ? "atualizando…" : (Updated == DateTime.MinValue ? "" : "Atualizado às " + Updated.ToString("HH:mm:ss"));
             string drag = "arraste para mover";
             float fy = Height - m - CFootH + 8;
-            Txt(g, when, fSmall, dim, x0, fy, mode);
+            Color whenC = dim;
+            if (k == "retro95") fy += 2;
+            if (k == "pixel") { drag = "ARRASTE"; if (lowMsg != null) { when = lowMsg; whenC = t.Accent2; } else when = when.ToUpper(); }
+            if (k == "hud") { when = when.ToUpper(); drag = drag.ToUpper(); }
+            Txt(g, when, fSmall, whenC, x0, fy, mode);
             Txt(g, drag, fSmall, dim, x1 - W(g, drag, fSmall), fy, mode);
         }
     }
@@ -1336,29 +1476,82 @@ class Flyout : Form {
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.AntiAlias;
         var shown = Visibles();
-        using (var fNum = new Font("Segoe UI", 16f, FontStyle.Bold))
+        using (var fNum = new Font("Segoe UI", 17f, FontStyle.Bold))
         using (var fName = new Font("Segoe UI Semibold", 9.5f))
         using (var fSmall = new Font("Segoe UI", 8f)) {
             if (shown.Count == 0) { Centered(g, "Nenhum dispositivo", fName, Color.White, Width / 2f, Height / 2f); return; }
-            const float D = 88, top = 14;
+            const float D = 88, top = 14, th = 10;
             for (int i = 0; i < shown.Count; i++) {
                 var rd = shown[i];
                 Reading r; Last.TryGetValue(rd.Id, out r);
-                bool ok = r != null && r.Ok, low = IsLow(r);
-                bool chg = ok && (r.Charge == Charge.Charging || r.Charge == Charge.Full);
-                Color c = low ? t.Low : (chg ? t.Accent2 : t.Accent);
-                float cx = 12 + i * RingW + RingW / 2f;
+                bool ok = r != null && r.Ok, low = IsLow(r), chg = IsCharging(r);
+                Color c = low ? t.Low : RingColors[i % RingColors.Length]; // cada aparelho com a sua cor
+                float cx = 12 + i * RingW + RingW / 2f, cy = top + D / 2;
                 var box = new RectangleF(cx - D / 2, top, D, D);
-                using (var pen = new Pen(Color.FromArgb(150, 0, 0, 0), 13f)) g.DrawEllipse(pen, box);       // contorno escuro
-                using (var pen = new Pen(Color.FromArgb(70, 255, 255, 255), 7f)) g.DrawEllipse(pen, box);   // trilho
-                if (ok && r.Percent > 0)
-                    using (var pen = new Pen(c, 7f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                        g.DrawArc(pen, box, -90, 360f * Math.Min(100, r.Percent) / 100f);
-                Centered(g, ok ? r.Percent + "%" : "--", fNum, low ? t.Low : Color.White, cx, top + D / 2);
+                // miolo escuro: o número fica legível sobre qualquer papel de parede
+                using (var b = new SolidBrush(Color.FromArgb(130, 10, 12, 18))) g.FillEllipse(b, RectangleF.Inflate(box, -th / 2, -th / 2));
+                using (var pen = new Pen(Color.FromArgb(150, 0, 0, 0), th + 5)) g.DrawEllipse(pen, box);     // contorno escuro
+                using (var pen = new Pen(Color.FromArgb(50, 255, 255, 255), th)) g.DrawEllipse(pen, box);    // trilho
+                if (ok && r.Percent > 0) {
+                    float sweep = 360f * Math.Min(100, r.Percent) / 100f;
+                    using (var pen = new Pen(Color.FromArgb(55, c), th + 8) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                        g.DrawArc(pen, box, -90, sweep);                                                     // brilho
+                    using (var pen = new Pen(c, th) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                        g.DrawArc(pen, box, -90, sweep);
+                    using (var pen = new Pen(Color.FromArgb(120, 255, 255, 255), 2f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                        g.DrawArc(pen, RectangleF.Inflate(box, -2, -2), -90, sweep);                         // reflexo
+                }
+                string num = ok ? r.Percent + "%" : "--";
+                Color numC = low ? t.Low : Color.White;
+                if (chg) { Centered(g, num, fNum, numC, cx, cy - 6); Bolt(g, cx, cy + 20, 1.2f, Color.FromArgb(255, 214, 80)); }
+                else Centered(g, num, fNum, numC, cx, cy);
+                // nome e detalhe numa pílula escura, sem contorno pesado nas letras
+                using (var b = new SolidBrush(Color.FromArgb(120, 10, 12, 18))) FillRound(g, b, new RectangleF(cx - RingW / 2f + 6, top + D + 9, RingW - 12, 40), 10);
                 string name = rd.Short ?? rd.Name;
-                Centered(g, Fit(g, name, fName, RingW - 10), fName, Color.White, cx, top + D + 20);
+                TxtC(g, Fit(g, name, fName, RingW - 20), fName, Color.White, cx, top + D + 13);
                 string sub = History.Estimate(rd.Id, r) ?? (r == null ? "Lendo…" : r.Status);
-                Centered(g, Fit(g, sub, fSmall, RingW - 8), fSmall, Color.FromArgb(225, 230, 235), cx, top + D + 39);
+                TxtC(g, Fit(g, sub, fSmall, RingW - 20), fSmall, Color.FromArgb(200, 208, 220), cx, top + D + 31);
+            }
+        }
+    }
+
+    void PaintPiles(Graphics g, Theme t) {
+        g.Clear(Color.Transparent);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        using (var b = new SolidBrush(Color.FromArgb(22, 24, 29))) FillRound(g, b, new RectangleF(0, 0, Width, Height), 14);
+        using (var pen = new Pen(Color.FromArgb(50, 54, 62))) using (var p = Round(new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), 14)) g.DrawPath(pen, p);
+        Color dim = Color.FromArgb(140, 146, 158);
+        var shown = Visibles();
+        using (var fHead = new Font("Segoe UI", 9.5f, FontStyle.Bold))
+        using (var fPct = new Font("Segoe UI", 13f, FontStyle.Bold))
+        using (var fName = new Font("Segoe UI Semibold", 9f))
+        using (var fSmall = new Font("Segoe UI", 8f)) {
+            Txt(g, "Baterias", fHead, dim, 16, 14, 0);
+            if (Busy) { string l = "lendo…"; Txt(g, l, fSmall, dim, Width - 16 - W(g, l, fSmall), 15, 0); }
+            if (shown.Count == 0) { TxtC(g, "Nenhum dispositivo conectado", fName, dim, Width / 2f, 96); return; }
+            float x0 = (Width - shown.Count * PileW) / 2f;
+            for (int i = 0; i < shown.Count; i++) {
+                var rd = shown[i];
+                Reading r; Last.TryGetValue(rd.Id, out r);
+                bool ok = r != null && r.Ok, low = IsLow(r), chg = IsCharging(r);
+                Color c = low ? t.Low : (chg ? t.Accent2 : t.Accent);
+                Color edge = low ? t.Low : Color.FromArgb(100, 106, 118);
+                float cx = x0 + i * PileW + PileW / 2f;
+                var body = new RectangleF(cx - 23, 50, 46, 84);
+                using (var b = new SolidBrush(edge)) FillRound(g, b, new RectangleF(cx - 9, 44, 18, 8), 2);     // polo
+                using (var b = new SolidBrush(Color.FromArgb(32, 35, 42))) FillRound(g, b, body, 7);
+                using (var pen = new Pen(edge, 2.5f)) using (var p = Round(body, 7)) g.DrawPath(pen, p);
+                if (ok && r.Percent > 0) { // enche de baixo para cima
+                    var inner = RectangleF.Inflate(body, -5, -5);
+                    float fh = Math.Max(4, inner.Height * Math.Min(100, r.Percent) / 100f);
+                    using (var b = new SolidBrush(c)) FillRound(g, b, new RectangleF(inner.X, inner.Bottom - fh, inner.Width, fh), 3);
+                }
+                if (chg) Bolt(g, cx, body.Y + body.Height / 2, 1.9f, Color.White);
+                TxtC(g, ok ? r.Percent + "%" : "--", fPct, low ? t.Low : Color.White, cx, 142);
+                TxtC(g, Fit(g, rd.Short ?? rd.Name, fName, PileW - 6), fName, Color.FromArgb(225, 228, 235), cx, 166);
+                string sub = History.Estimate(rd.Id, r) ?? (r == null ? "Lendo…" : r.Status);
+                TxtC(g, Fit(g, sub, fSmall, PileW - 4), fSmall, dim, cx, 184);
             }
         }
     }

@@ -73,7 +73,7 @@ O script gera o `BatteryTray.exe` e imprime o SHA256 dele, para você conferir c
   - atualizar agora
   - painel sempre na frente: deixa o painel aberto por cima de todos os programas, sem sumir ao clicar fora; clique de novo para desligar
   - tema: Clássico (segue o claro/escuro do Windows) ou Terminal em verde, azul, vermelho, cinza, branco ou roxo
-  - temas com fundo transparente ou diferente: Vidro (acrílico, desfoca o que está atrás), Flutuante (sem fundo, só texto e barras com contorno), Neon cyberpunk, LCD retrô, Anéis (um medidor redondo por dispositivo, sem fundo), Pastel claro e Synthwave
+  - temas com fundo transparente ou diferente: Vidro (acrílico, desfoca o que está atrás), Flutuante (sem fundo, só texto e barras com contorno), Neon cyberpunk, Anéis (um medidor redondo colorido por dispositivo, sem fundo, com raio quando está carregando), Pastel claro, Synthwave, Retrô 95 (janela estilo Windows 95), Caderno (folha pautada com marca-texto), Pixel 8-bit (corações no lugar da barra), HUD (sem fundo, cantos de mira e barra segmentada) e Pilhas (uma pilha em pé por dispositivo)
   - bateria baixa (20% ou menos, fora da tomada) aparece em vermelho ou laranja em todos os temas
   - dispositivos: para cada um, mostrar ou esconder, a partir de quantos % avisar (30, 20, 15, 10 ou nunca) e mover para cima ou para baixo
   - um ícone só na bandeja: mostra só o dispositivo com menos bateria; passe o mouse para ver todos
