@@ -32,7 +32,7 @@ O receptor `25A7:FA70` não manda a bateria para o PC:
 
 O software oficial só enxerga o teclado no cabo (FN+5, modo USB `258A:0049`). No modo sem fio, o único indicador é o LED da tecla **M**: verde com bateria boa, piscando com bateria baixa.
 
-**Escuta passiva:** enquanto o BatteryTray roda na bandeja, ele grava em `%APPDATA%\BatteryTray\teclado-log.txt` tudo o que o receptor do teclado mandar pelos canais do fabricante.
+**Escuta passiva (opcional):** com a opção **Escutar o receptor 2.4G do teclado (log)** marcada no menu, o BatteryTray grava em `%APPDATA%\BatteryTray\teclado-log.txt` tudo o que o receptor do teclado mandar pelos canais do fabricante. Ela vem desligada.
 - Só lê: nunca envia nada ao teclado.
 - As teclas que você digita não passam por esses canais e não são registradas.
 - O log fica limitado a 1 MB.
@@ -43,6 +43,9 @@ Se você descobrir o comando, abra uma *issue* ou um *pull request*.
 
 ### Controle PS4: precisa do relatório completo
 Pelo Bluetooth, o controle começa mandando um relatório curto (`0x01`), sem a bateria. O relatório completo (`0x11`) só aparece depois que algum programa o pede, como Steam, DS4Windows ou um jogo. O BatteryTray não faz esse pedido: trocar o formato pode atrapalhar jogos que esperam o relatório curto. Se o painel mostrar "Conectado, sem dado de bateria", abra o Steam ou o DS4Windows uma vez com o controle ligado.
+
+## Baixar
+O `BatteryTray.exe` pronto fica na página de [Releases](../../releases). Ele é compilado pelo GitHub Actions a partir do código daquela versão, e o SHA256 vem junto, no arquivo `BatteryTray.exe.sha256`.
 
 ## Compilar você mesmo
 Não precisa instalar nada: o compilador C# já vem no Windows.
@@ -83,9 +86,10 @@ O script gera o `BatteryTray.exe` e imprime o SHA256 dele, para você conferir c
   - falar os avisos em voz alta (ex.: "Mouse com 15% de bateria"), veja [Voz dos avisos](#voz-dos-avisos)
   - testar a voz do aviso
   - atalho Ctrl+Alt+B (pode desligar se outro programa usar a mesma tecla)
+  - escutar o receptor 2.4G do teclado (log), veja [Por que o modo 2.4G não mostra a bateria](#por-que-o-modo-24g-não-mostra-a-bateria)
   - iniciar com o Windows
   - sair
-- `BatteryTray.exe --test` imprime as leituras no console.
+- `BatteryTray.exe --test` imprime as leituras no console (cmd ou PowerShell) de onde foi chamado.
 - `BatteryTray.exe --test-voice` fala a sequência de avisos (20, 15, 10 e 5%) para você conferir a voz.
 - `BatteryTray.exe --snap <pasta>` salva um PNG do painel em cada tema, com dados de exemplo.
 - O histórico das últimas 48 h fica em `%APPDATA%\BatteryTray\historico.txt`.
@@ -107,9 +111,10 @@ O script só grava os áudios que ainda não existem. Para outra voz, use `-Voz 
 ## O que o programa faz no seu PC
 - Abre os receptores HID listados acima e manda os comandos de leitura de bateria. Nenhum comando grava nada no dispositivo.
 - Para o teclado, só consulta a propriedade de bateria que o Windows já mantém para o dispositivo Bluetooth.
-- Grava `%APPDATA%\BatteryTray\config.txt`, o `historico.txt`, o `teclado-log.txt` da escuta passiva e o `avisos-log.txt`.
+- Grava `%APPDATA%\BatteryTray\config.txt`, o `historico.txt`, o `avisos-log.txt` e, só com a escuta passiva ligada, o `teclado-log.txt`.
 - Grava `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BatteryTray`, mas só quando você marca "Iniciar com o Windows". Desmarcar apaga.
 - Não acessa a internet. Só o `gerar-vozes.ps1`, que você roda à parte, usa a internet para gravar os áudios.
+- Em telas com zoom (125%, 150%…), o painel se ajusta sozinho para não sair borrado.
 
 ## Alerta de antivírus (falso positivo)
 Alguns antivírus de heurística ou *machine learning* (por exemplo Bkav, Elastic e SecureAge no VirusTotal) podem marcar o `.exe`. Os motivos são:

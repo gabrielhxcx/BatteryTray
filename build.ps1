@@ -11,4 +11,6 @@ $speech = Get-ChildItem "$env:WINDIR\Microsoft.NET\assembly\GAC_MSIL\System.Spee
 if ($LASTEXITCODE -eq 0) {
     "OK -> $PSScriptRoot\BatteryTray.exe"
     "SHA256: " + (Get-FileHash "$PSScriptRoot\BatteryTray.exe" -Algorithm SHA256).Hash
+} else {
+    exit $LASTEXITCODE  # o compilador falhou: devolve o erro (o GitHub Actions marca a compilação como falha)
 }

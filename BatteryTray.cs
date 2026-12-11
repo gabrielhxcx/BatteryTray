@@ -185,7 +185,12 @@ class CompxMouseReader : DeviceReader {
             bool ok = false;
             var wt = new Thread(() => { ok = Hid.HidD_SetFeature(hf, req, 17); });
             wt.IsBackground = true; wt.Start();
-            if (!wt.Join(2000)) return new Reading { Present = true, Status = "Receptor não respondeu" };
+            if (!wt.Join(2000)) {
+                // receptor travado: cancela as duas esperas antes de fechar, para as threads não ficarem presas
+                Hid.CancelIoEx(hf, IntPtr.Zero); Hid.CancelIoEx(hi, IntPtr.Zero);
+                wt.Join(300); rt.Join(300);
+                return new Reading { Present = true, Status = "Receptor não respondeu" };
+            }
             if (!ok) { Hid.CancelIoEx(hi, IntPtr.Zero); return new Reading { Present = true, Status = "Falha ao consultar o receptor" }; }
 
             done.WaitOne(1500);
@@ -360,9 +365,10 @@ class KeyboardReader : DeviceReader {
 // Grava em %APPDATA%\BatteryTray\teclado-log.txt tudo o que chegar pelos canais do fabricante
 // (UsagePage 0xFF00+). As teclas normais e as de mídia vão por outras coleções e não são registradas.
 static class KeyboardListener {
-    public static bool Enabled;
+    public static bool Enabled; // opção "Escutar o receptor 2.4G do teclado" no menu (desligada por padrão)
     static readonly object sync = new object();
     static readonly HashSet<string> active = new HashSet<string>();
+    static readonly Dictionary<string, SafeFileHandle> handles = new Dictionary<string, SafeFileHandle>();
     static int packets;
     public static int Packets { get { lock (sync) return packets; } }
 
@@ -379,7 +385,7 @@ static class KeyboardListener {
             SafeFileHandle h;
             try { h = Hid.Open(d.Path, false); } catch { continue; }
             string tag = Tag(key);
-            lock (sync) active.Add(key);
+            lock (sync) { active.Add(key); handles[key] = h; }
             Log(tag + " escuta iniciada (UsagePage " + d.UsagePage.ToString("X4") + ", " + d.InLen + " bytes)");
             var t = new Thread(() => {
                 var b = new byte[Math.Max((int)d.InLen, 65)]; int n;
@@ -390,13 +396,18 @@ static class KeyboardListener {
                         Log(tag + " " + BitConverter.ToString(b, 0, n));
                     }
                 } catch { }
-                Log(tag + " escuta encerrada (receptor removido?)");
+                Log(tag + " escuta encerrada" + (Enabled ? " (receptor removido?)" : " (desligada no menu)"));
                 h.Close();
-                lock (sync) active.Remove(key);
+                lock (sync) { active.Remove(key); handles.Remove(key); }
             });
             t.IsBackground = true; t.Name = "kb-listen " + tag; t.Start();
         }
         lock (sync) return active.Count;
+    }
+
+    // Desligada no menu: cancela as leituras em andamento; cada thread fecha o próprio canal ao sair
+    public static void StopAll() {
+        lock (sync) foreach (var h in handles.Values) { try { Hid.CancelIoEx(h, IntPtr.Zero); } catch { } }
     }
 
     static string Tag(string lowerPath) {
@@ -512,6 +523,7 @@ class Settings {
     public bool NotifyFull = true;  // avisar quando terminar de carregar
     public bool Compact;            // um ícone só na bandeja, com a menor bateria
     public bool Hotkey = true;      // Ctrl+Alt+B abre o painel
+    public bool KbListen;           // escuta passiva do receptor 2.4G do teclado (teclado-log.txt)
     public bool HasPos; public Point Pos; // onde o painel foi arrastado
     public List<string> Order = new List<string>();          // ordem dos dispositivos
     public HashSet<string> Hidden = new HashSet<string>();   // escondidos da bandeja e do painel
@@ -542,6 +554,7 @@ class Settings {
                 if (kv[0] == "full") s.NotifyFull = kv[1] == "1";
                 if (kv[0] == "compact") s.Compact = kv[1] == "1";
                 if (kv[0] == "hotkey") s.Hotkey = kv[1] == "1";
+                if (kv[0] == "kblisten") s.KbListen = kv[1] == "1";
                 if (kv[0] == "pos") {
                     var xy = kv[1].Split(','); int x, y;
                     if (xy.Length == 2 && int.TryParse(xy[0], out x) && int.TryParse(xy[1], out y)) { s.HasPos = true; s.Pos = new Point(x, y); }
@@ -558,7 +571,7 @@ class Settings {
             Directory.CreateDirectory(Dir);
             var l = new List<string> {
                 "interval=" + Interval, "notify=" + (Notify ? "1" : "0"), "speak=" + (Speak ? "1" : "0"), "pinned=" + (Pinned ? "1" : "0"), "theme=" + Theme,
-                "full=" + (NotifyFull ? "1" : "0"), "compact=" + (Compact ? "1" : "0"), "hotkey=" + (Hotkey ? "1" : "0"),
+                "full=" + (NotifyFull ? "1" : "0"), "compact=" + (Compact ? "1" : "0"), "hotkey=" + (Hotkey ? "1" : "0"), "kblisten=" + (KbListen ? "1" : "0"),
                 "order=" + string.Join(",", Order.ToArray()), "hidden=" + string.Join(",", new List<string>(Hidden).ToArray())
             };
             if (HasPos) l.Add("pos=" + Pos.X + "," + Pos.Y);
@@ -925,23 +938,42 @@ class Flyout : Form {
         return l;
     }
 
+    // ------------------------------------------------ escala (telas com zoom de 125%, 150%...)
+    // O programa avisa ao Windows que cuida do próprio DPI (app.manifest), para o painel não sair borrado.
+    // Os temas desenham em unidades de 96 dpi: dentro do Flyout, Width e Height são esse tamanho lógico,
+    // e a janela de verdade (base.Width, base.Height) tem esse tamanho multiplicado pela escala da tela.
+    float scale = 1f;
+    int lw, lh;
+    new int Width { get { return lw; } }
+    new int Height { get { return lh; } }
+    void SetLogicalSize(int w, int h) {
+        lw = w; lh = h;
+        base.Width = (int)Math.Ceiling(w * scale); base.Height = (int)Math.Ceiling(h * scale);
+    }
+    static float ScreenScale() {
+        try { using (var g = Graphics.FromHwnd(IntPtr.Zero)) return Math.Max(1f, g.DpiX / 96f); }
+        catch { return 1f; }
+    }
+
     void Place(Rectangle wa) {
         int n = Math.Max(1, Visibles().Count); // sem nenhum: uma linha com o aviso
         var t = Theme.Current;
-        if (t.Terminal) { Width = 380; Height = HeadH + n * TRowH + FootH; }
-        else if (t.Classic) { Width = 320; Height = Pad * 2 + n * RowH + 40; }
-        else if (t.Kind == "aneis") { Width = n * RingW + 24; Height = RingH; }
-        else if (t.Kind == "pilhas") { Width = Math.Max(220, n * PileW + 32); Height = PileH; }
-        else { int m = Inset(t); Width = CardW + m * 2; Height = m * 2 + CHeadH + n * CRowH + CFootH; }
+        if (t.Terminal) SetLogicalSize(380, HeadH + n * TRowH + FootH);
+        else if (t.Classic) SetLogicalSize(320, Pad * 2 + n * RowH + 40);
+        else if (t.Kind == "aneis") SetLogicalSize(n * RingW + 24, RingH);
+        else if (t.Kind == "pilhas") SetLogicalSize(Math.Max(220, n * PileW + 32), PileH);
+        else { int m = Inset(t); SetLogicalSize(CardW + m * 2, m * 2 + CHeadH + n * CRowH + CFootH); }
+        int pw = base.Width, ph = base.Height, gap = (int)Math.Round(12 * scale); // em pixels reais da tela
         if (HasPos) {
             var w = Screen.FromPoint(Pos).WorkingArea; // a tela pode ter mudado: mantém o painel dentro dela
-            Left = Math.Max(w.Left, Math.Min(Pos.X, w.Right - Width));
-            Top = Math.Max(w.Top, Math.Min(Pos.Y, w.Bottom - Height));
-        } else { Left = wa.Right - Width - 12; Top = wa.Bottom - Height - 12; }
+            Left = Math.Max(w.Left, Math.Min(Pos.X, w.Right - pw));
+            Top = Math.Max(w.Top, Math.Min(Pos.Y, w.Bottom - ph));
+        } else { Left = wa.Right - pw - gap; Top = wa.Bottom - ph - gap; }
     }
 
     public void ShowNear() {
         if (!IsHandleCreated) CreateHandle(); // a janela em camadas precisa do bitmap antes de aparecer
+        scale = ScreenScale();
         Place(Screen.FromPoint(Cursor.Position).WorkingArea);
         Render();
         Show(); Activate();
@@ -951,6 +983,7 @@ class Flyout : Form {
     // refaz o tamanho sem roubar o foco (um dispositivo conectou ou desconectou)
     public void Relayout() {
         if (!Visible) return;
+        scale = ScreenScale();
         Place(Screen.FromControl(this).WorkingArea);
         Render();
     }
@@ -1018,8 +1051,10 @@ class Flyout : Form {
 
     Bitmap Draw() {
         var t = Theme.Current;
-        var bmp = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
+        var bmp = new Bitmap(base.Width, base.Height, PixelFormat.Format32bppArgb);
+        bmp.SetResolution(96, 96); // fontes em pontos: a escala vem só do ScaleTransform abaixo
         using (var g = Graphics.FromImage(bmp)) {
+            if (scale != 1f) g.ScaleTransform(scale, scale);
             if (t.Terminal) PaintTerminal(g, t);
             else if (t.Classic) PaintClassic(g);
             else if (t.Kind == "aneis") PaintRings(g, t);
@@ -1707,7 +1742,7 @@ class TrayApp : ApplicationContext {
     int shownCount = -1;
 
     public TrayApp() {
-        KeyboardListener.Enabled = true;
+        KeyboardListener.Enabled = settings.KbListen;
         Theme.Current = Theme.Find(settings.Theme);
         History.Load();
         SortReaders();
@@ -1879,6 +1914,14 @@ class TrayApp : ApplicationContext {
             settings.Hotkey = want; settings.Save();
         };
         m.Items.Add(hk);
+        var kl = new ToolStripMenuItem("Escutar o receptor 2.4G do teclado (log)");
+        kl.Click += delegate {
+            settings.KbListen = !settings.KbListen; settings.Save();
+            KeyboardListener.Enabled = settings.KbListen;
+            if (!settings.KbListen) KeyboardListener.StopAll();
+            RefreshNow();
+        };
+        m.Items.Add(kl);
         var sw = new ToolStripMenuItem("Iniciar com o Windows");
         sw.Click += delegate { try { Settings.StartWithWindows = !Settings.StartWithWindows; } catch (Exception ex) { MessageBox.Show(ex.Message, "BatteryTray"); } };
         m.Items.Add(sw);
@@ -1889,7 +1932,7 @@ class TrayApp : ApplicationContext {
             open.Text = on ? "Abrir painel (Ctrl+Alt+B)" : "Abrir painel";
             pin.Checked = settings.Pinned; home.Enabled = settings.HasPos; cp.Checked = settings.Compact;
             nt.Checked = settings.Notify; fl.Checked = settings.NotifyFull; sp.Checked = settings.Speak;
-            hk.Checked = on; sw.Checked = Settings.StartWithWindows;
+            hk.Checked = on; kl.Checked = settings.KbListen; sw.Checked = Settings.StartWithWindows;
         };
         return m;
     }
@@ -2052,9 +2095,14 @@ class TrayApp : ApplicationContext {
 }
 
 static class Program {
+    // O .exe é compilado como app de janela (/target:winexe), que não tem console próprio.
+    // No --test, anexa ao console de quem chamou (cmd ou PowerShell) para o texto aparecer lá.
+    [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
+
     [STAThread]
     static void Main(string[] args) {
         if (args.Length > 0 && args[0] == "--test") {
+            if (AttachConsole(-1 /* ATTACH_PARENT_PROCESS */)) Console.WriteLine(); // pula a linha do prompt
             History.Load();
             foreach (var rd in new DeviceReader[] { new CorsairReader(), new CompxMouseReader(), new KeyboardReader(), new DualShockReader() }) {
                 Reading r;
