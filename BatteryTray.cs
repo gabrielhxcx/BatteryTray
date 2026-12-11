@@ -595,6 +595,7 @@ static class History {
     static string FilePath { get { return Path.Combine(Settings.Dir, "historico.txt"); } }
 
     public static void Load() {
+        LoadRates();
         try {
             if (!File.Exists(FilePath)) return;
             DateTime min = DateTime.Now - Keep;
@@ -631,6 +632,10 @@ static class History {
         l.Add(s);
         DateTime min = DateTime.Now - Keep;
         while (l.Count > 0 && l[0].T < min) l.RemoveAt(0);
+        if (r.Charge != Charge.Full) {
+            var t = Analyze(id, s.C);
+            if (t != null && t.Rate > 0) Learn(id, s.C, t.Rate);
+        }
         try {
             Directory.CreateDirectory(Settings.Dir);
             var fi = new FileInfo(FilePath);
@@ -648,29 +653,106 @@ static class History {
         File.WriteAllLines(FilePath, lines.ToArray());
     }
 
-    // Tempo até acabar (descarregando) ou até encher (carregando), pela inclinação das últimas leituras
+    // Ritmo aprendido (% por hora) de cada dispositivo, descarregando e carregando, em ritmo.txt.
+    // Serve quando a carga ou descarga atual ainda não andou o bastante para medir.
+    static readonly Dictionary<string, double> learned = new Dictionary<string, double>();
+    static string RatePath { get { return Path.Combine(Settings.Dir, "ritmo.txt"); } }
+    static string RateKey(string id, bool chg) { return id + ";" + (chg ? "1" : "0"); }
+
+    public static void LoadRates() {
+        try {
+            if (!File.Exists(RatePath)) return;
+            foreach (var line in File.ReadAllLines(RatePath)) {
+                var p = line.Split(';'); double v;
+                if (p.Length == 3 && double.TryParse(p[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v) && v > 0)
+                    learned[p[0] + ";" + p[1]] = v;
+            }
+        } catch { }
+    }
+
+    static void Learn(string id, bool chg, double rate) {
+        double old;
+        string k = RateKey(id, chg);
+        if (learned.TryGetValue(k, out old) && Math.Abs(old - rate) < old * 0.05) return;
+        learned[k] = rate;
+        try {
+            var lines = new List<string>();
+            foreach (var kv in learned) lines.Add(kv.Key + ";" + kv.Value.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture));
+            Directory.CreateDirectory(Settings.Dir);
+            File.WriteAllLines(RatePath, lines.ToArray());
+        } catch { }
+    }
+
+    class Trend { public double Rate; public double SinceCross; public int Crossings; }
+
+    // Anda pelo trecho atual de descarga (ou carga) e conta as viradas de nível. Mouse e teclado só informam
+    // em degraus de 10% e às vezes oscilam entre dois degraus: o nível filtrado só anda num sentido, então
+    // 90→100→90 conta como uma virada só. Buracos de mais de 30 min sem leitura (dispositivo dormindo ou
+    // desligado) não contam como tempo de uso.
+    static Trend Analyze(string id, bool chg) {
+        var l = Get(id);
+        if (l.Count == 0) return null;
+        var last = l[l.Count - 1];
+        if (last.C != chg) return null;
+        int start = l.Count - 1;
+        for (int i = l.Count - 2; i >= 0; i--) {
+            var s = l[i]; var nx = l[i + 1];
+            if (s.C != chg) break;
+            if (chg ? s.P > nx.P + 15 : s.P + 15 < nx.P) break; // salto ao contrário: carregou ou gastou longe do app
+            start = i;
+        }
+        var t = new Trend();
+        int lvl = l[start].P, firstLvl = lvl;
+        double active = 0, firstCross = -1, lastCross = 0;
+        for (int i = start + 1; i < l.Count; i++) {
+            double dt = (l[i].T - l[i - 1].T).TotalHours;
+            if (dt <= 0.5) active += dt;
+            int p = l[i].P;
+            if (chg ? p > lvl : p < lvl) {
+                lvl = p; lastCross = active; t.Crossings++;
+                if (firstCross < 0) { firstCross = active; firstLvl = p; }
+            }
+        }
+        double gap = (DateTime.Now - last.T).TotalHours;
+        if (gap > 0 && gap <= 0.5) active += gap;
+        t.SinceCross = active - lastCross; // sem virada: desde o começo do trecho
+        double span = lastCross - firstCross;
+        if (t.Crossings >= 2 && span >= 0.33 && Math.Abs(lvl - firstLvl) >= 3) t.Rate = Math.Abs(lvl - firstLvl) / span;
+        return t;
+    }
+
+    // Tamanho do degrau das leituras: 10 quando o dispositivo só informa múltiplos de 10
+    static int StepOf(string id) {
+        foreach (var s in Get(id)) if (s.P % 10 != 0) return 1;
+        return 10;
+    }
+
+    // Tempo até acabar (descarregando) ou até encher (carregando). Usa o ritmo medido agora ou, sem ele,
+    // o último ritmo aprendido. Se o nível está parado há tempo demais para esse ritmo, mostra o mínimo
+    // garantido ("mais de X"): ficar S horas sem gastar um degrau quer dizer que gasta menos de degrau/S por hora.
     public static string Estimate(string id, Reading r) {
         if (r == null || !r.Ok || r.Charge == Charge.Full) return null;
         bool chg = r.Charge == Charge.Charging;
-        if (chg && r.Percent >= 100) return null;
-        var l = Get(id);
-        if (l.Count < 2) return null;
-        var last = l[l.Count - 1];
-        if (last.C != chg) return null;
-        var first = last;
-        for (int i = l.Count - 2; i >= 0; i--) {
-            var s = l[i];
-            if (s.C != chg) break;
-            if (first.T - s.T > TimeSpan.FromMinutes(30)) break; // buraco: o dispositivo ficou desligado
-            if (chg ? s.P > first.P + 1 : s.P < first.P - 1) break; // mudou de direção
-            first = s;
+        if (chg ? r.Percent >= 100 : r.Percent <= 0) return null;
+        var t = Analyze(id, chg);
+        double togo = chg ? 100 - r.Percent : r.Percent;
+        double rate = 0;
+        if (t != null && t.Rate > 0) rate = t.Rate;
+        else learned.TryGetValue(RateKey(id, chg), out rate);
+        double bound = t != null && t.SinceCross >= 0.5 ? togo * t.SinceCross / StepOf(id) : 0;
+        if (rate > 0 && togo / rate >= bound) {
+            double left = togo / rate;
+            return chg ? "cheio em ≈ " + Fmt(left) : "≈ " + Fmt(left) + " restantes";
         }
-        double h = (last.T - first.T).TotalHours;
-        int d = chg ? last.P - first.P : first.P - last.P;
-        if (h < 0.33 || d < 3) return null;
-        double rate = d / h; // % por hora
-        double left = chg ? (100 - r.Percent) / rate : r.Percent / rate;
-        return chg ? "cheio em ≈ " + Fmt(left) : "≈ " + Fmt(left) + " restantes";
+        if (bound <= 0) return null;
+        if (bound >= 10) bound = Math.Floor(bound); // é um mínimo: não arredonda para cima
+        return chg ? "cheio em mais de " + Fmt(bound) : "mais de " + Fmt(bound) + " restantes";
+    }
+
+    // Versão curta para os temas estreitos (Anéis e Pilhas): "≈ 12 h", "+9 h 10", "cheio ≈ 40 min"
+    public static string Short(string est) {
+        if (est == null) return null;
+        return est.Replace(" restantes", "").Replace("mais de ", "+").Replace("cheio em ", "cheio ");
     }
 
     public static string Fmt(double h) {
@@ -1509,7 +1591,7 @@ class Flyout : Form {
                 using (var b = new SolidBrush(Color.FromArgb(120, 10, 12, 18))) FillRound(g, b, new RectangleF(cx - RingW / 2f + 6, top + D + 9, RingW - 12, 40), 10);
                 string name = rd.Short ?? rd.Name;
                 TxtC(g, Fit(g, name, fName, RingW - 20), fName, Color.White, cx, top + D + 13);
-                string sub = History.Estimate(rd.Id, r) ?? (r == null ? "Lendo…" : r.Status);
+                string sub = History.Short(History.Estimate(rd.Id, r)) ?? (r == null ? "Lendo…" : r.Status);
                 TxtC(g, Fit(g, sub, fSmall, RingW - 20), fSmall, Color.FromArgb(200, 208, 220), cx, top + D + 31);
             }
         }
@@ -1550,7 +1632,7 @@ class Flyout : Form {
                 if (chg) Bolt(g, cx, body.Y + body.Height / 2, 1.9f, Color.White);
                 TxtC(g, ok ? r.Percent + "%" : "--", fPct, low ? t.Low : Color.White, cx, 142);
                 TxtC(g, Fit(g, rd.Short ?? rd.Name, fName, PileW - 6), fName, Color.FromArgb(225, 228, 235), cx, 166);
-                string sub = History.Estimate(rd.Id, r) ?? (r == null ? "Lendo…" : r.Status);
+                string sub = History.Short(History.Estimate(rd.Id, r)) ?? (r == null ? "Lendo…" : r.Status);
                 TxtC(g, Fit(g, sub, fSmall, PileW - 4), fSmall, dim, cx, 184);
             }
         }
@@ -1973,10 +2055,12 @@ static class Program {
     [STAThread]
     static void Main(string[] args) {
         if (args.Length > 0 && args[0] == "--test") {
+            History.Load();
             foreach (var rd in new DeviceReader[] { new CorsairReader(), new CompxMouseReader(), new KeyboardReader(), new DualShockReader() }) {
                 Reading r;
                 try { r = rd.Read(); } catch (Exception ex) { r = new Reading { Status = "Erro: " + ex.Message }; }
-                Console.WriteLine(rd.Name + ": " + (r.Ok ? r.Percent + "% (" + r.Charge + ") " : "") + r.Status);
+                string est = History.Estimate(rd.Id, r);
+                Console.WriteLine(rd.Name + ": " + (r.Ok ? r.Percent + "% (" + r.Charge + ") " : "") + r.Status + (est != null ? " | " + est : ""));
             }
             foreach (var b in BleBattery.All())
                 if (b.Percent >= 0 && !BleReader.Excluded(b.Name))
