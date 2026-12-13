@@ -37,6 +37,7 @@ class Reading {
     public string Status = "";
     public DateTime When = DateTime.Now;
     public bool Est;       // porcentagem estimada: o dispositivo não atualiza o nível enquanto carrega
+    public bool Inferida;  // carga deduzida da subida do nível (sem sinal do cabo): 100% aí não quer dizer cheio
 }
 
 // ---------------------------------------------------------------- HID
@@ -2063,8 +2064,11 @@ class TrayApp : ApplicationContext {
             if (!res.TryGetValue(rd.Id, out r)) continue;
             if (rd is KeyboardReader && r.Ok && r.Charge == Charge.Unknown
                 && DateTime.Now - History.LastNewHigh(rd.Id, r.Percent) < TimeSpan.FromMinutes(60)) {
-                r.Charge = r.Percent >= 100 ? Charge.Full : Charge.Charging;
-                r.Status = (r.Charge == Charge.Full ? "Carga completa" : "Carregando") + " (o nível subiu) · " + r.Status;
+                // no cabo o teclado já informa 100% antes de encher (a tensão de carga infla o nível):
+                // fica "carregando", sem aviso de carga completa
+                r.Charge = Charge.Charging;
+                r.Inferida = true;
+                r.Status = "Carregando (o nível subiu" + (r.Percent >= 100 ? "; no cabo o teclado marca 100% antes de encher" : "") + ") · " + r.Status;
             }
             History.Add(rd.Id, r); // o histórico e os avisos usam sempre o valor lido
             var shown = Progress(rd.Id, r);
@@ -2119,7 +2123,7 @@ class TrayApp : ApplicationContext {
     void Alerts(DeviceReader rd, Reading r) {
         NotifyIcon ni = IconFor(rd);
         // carga completa: só depois de ter sido visto carregando
-        bool full = r.Charge == Charge.Full || (r.Charge == Charge.Charging && r.Percent >= 100);
+        bool full = !r.Inferida && (r.Charge == Charge.Full || (r.Charge == Charge.Charging && r.Percent >= 100));
         if (full) {
             if (charging.Remove(rd.Id)) {
                 Voice.Log(rd.Short + ": carga completa (" + r.Percent + "%, " + r.Charge + ")");
