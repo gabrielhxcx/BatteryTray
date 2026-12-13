@@ -1729,6 +1729,7 @@ class TrayApp : ApplicationContext {
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer pinTimer = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer devTimer = new System.Windows.Forms.Timer { Interval = 1500 }; // espera o dispositivo terminar de conectar
+    readonly System.Windows.Forms.Timer resumeTimer = new System.Windows.Forms.Timer { Interval = 5000 }; // ao acordar: espera USB e Bluetooth voltarem
     readonly Flyout fly = new Flyout();
     readonly ContextMenuStrip menu;
     readonly NotifyIcon compact; // modo "um ícone só"
@@ -1762,6 +1763,8 @@ class TrayApp : ApplicationContext {
         msg.HotKey += TogglePanel;
         if (settings.Hotkey && !msg.SetHotkey(true)) Voice.Log("atalho Ctrl+Alt+B já está em uso por outro programa");
         devTimer.Tick += delegate { devTimer.Stop(); RefreshNow(); };
+        resumeTimer.Tick += delegate { resumeTimer.Stop(); timer.Stop(); timer.Start(); RefreshNow(); };
+        SystemEvents.PowerModeChanged += OnPowerMode;
 
         timer.Interval = settings.Interval * 1000;
         timer.Tick += delegate { RefreshNow(); };
@@ -1772,6 +1775,12 @@ class TrayApp : ApplicationContext {
         pinTimer.Start();
         RefreshNow();
         if (settings.Pinned) fly.ShowNear(); // fixado: já abre junto com o programa
+    }
+
+    // voltou da suspensão: lê de novo em vez de esperar o intervalo (até 5 min com leituras velhas)
+    void OnPowerMode(object s, PowerModeChangedEventArgs e) {
+        if (e.Mode != PowerModes.Resume) return;
+        try { fly.BeginInvoke((MethodInvoker)delegate { resumeTimer.Stop(); resumeTimer.Start(); }); } catch { }
     }
 
     void OnClick(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) TogglePanel(); }
@@ -2084,7 +2093,8 @@ class TrayApp : ApplicationContext {
     }
 
     protected override void ExitThreadCore() {
-        timer.Stop(); pinTimer.Stop(); devTimer.Stop();
+        SystemEvents.PowerModeChanged -= OnPowerMode;
+        timer.Stop(); pinTimer.Stop(); devTimer.Stop(); resumeTimer.Stop();
         msg.Close();
         foreach (var ni in icons.Values) { ni.Visible = false; ni.Dispose(); }
         compact.Visible = false; compact.Dispose();
