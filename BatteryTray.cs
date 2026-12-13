@@ -36,6 +36,7 @@ class Reading {
     public Charge Charge;
     public string Status = "";
     public DateTime When = DateTime.Now;
+    public bool Est;       // porcentagem estimada: o dispositivo não atualiza o nível enquanto carrega
 }
 
 // ---------------------------------------------------------------- HID
@@ -696,6 +697,12 @@ static class History {
         } catch { }
     }
 
+    // Ritmo de carga (% por hora): o aprendido ou, sem ele, um padrão de mouse e teclado (cheio em ~2 h 30)
+    public static double ChargeRate(string id) {
+        double v;
+        return learned.TryGetValue(RateKey(id, true), out v) && v > 0 ? v : 40;
+    }
+
     class Trend { public double Rate; public double SinceCross; public int Crossings; }
 
     // Anda pelo trecho atual de descarga (ou carga) e conta as viradas de nível. Mouse e teclado só informam
@@ -735,7 +742,7 @@ static class History {
     }
 
     // Tamanho do degrau das leituras: 10 quando o dispositivo só informa múltiplos de 10
-    static int StepOf(string id) {
+    public static int StepOf(string id) {
         foreach (var s in Get(id)) if (s.P % 10 != 0) return 1;
         return 10;
     }
@@ -747,6 +754,7 @@ static class History {
         if (r == null || !r.Ok || r.Charge == Charge.Full) return null;
         bool chg = r.Charge == Charge.Charging;
         if (chg ? r.Percent >= 100 : r.Percent <= 0) return null;
+        if (r.Est) return "cheio em ≈ " + Fmt((100 - r.Percent) / ChargeRate(id));
         var t = Analyze(id, chg);
         double togo = chg ? 100 - r.Percent : r.Percent;
         double rate = 0;
@@ -1819,7 +1827,7 @@ class TrayApp : ApplicationContext {
     static string Tip(DeviceReader rd, Reading r) {
         if (r == null) return rd.Short + ": lendo…";
         if (!r.Ok) return rd.Short + ": " + r.Status;
-        string s = rd.Short + ": " + r.Percent + "%" + (r.Charge == Charge.Charging ? " (carregando)" : r.Charge == Charge.Full ? " (cheia)" : "");
+        string s = rd.Short + ": " + (r.Est ? "≈ " : "") + r.Percent + "%" + (r.Charge == Charge.Charging ? (r.Est ? " (carregando, estimado)" : " (carregando)") : r.Charge == Charge.Full ? " (cheia)" : "");
         string est = History.Estimate(rd.Id, r);
         return est == null ? s : s + "\n" + est;
     }
@@ -2035,9 +2043,10 @@ class TrayApp : ApplicationContext {
         foreach (var rd in readers) {
             Reading r;
             if (!res.TryGetValue(rd.Id, out r)) continue;
-            last[rd.Id] = r;
-            History.Add(rd.Id, r);
-            Draw(rd.Id, EnsureIcon(rd), r, Tip(rd, r));
+            History.Add(rd.Id, r); // o histórico e os avisos usam sempre o valor lido
+            var shown = Progress(rd.Id, r);
+            last[rd.Id] = shown;
+            Draw(rd.Id, EnsureIcon(rd), shown, Tip(rd, shown));
         }
         if (added) foreach (var ni in icons.Values) ni.Visible = false; // reaparecem na ordem certa
         UpdateTray();
@@ -2049,6 +2058,30 @@ class TrayApp : ApplicationContext {
         if (count != shownCount) { shownCount = count; fly.Relayout(); }
         else if (fly.Visible) fly.Invalidate();
         if (again) RefreshNow();
+    }
+
+    // Mouse e teclado (degraus de 10%) podem não atualizar o nível enquanto carregam: o mouse Redragon fica
+    // no valor de quando o cabo entrou até ser reconectado. Enquanto o nível lido não sobe, a porcentagem
+    // mostrada anda pelo ritmo de carga (aprendido ou padrão), marcada como estimada e sem passar de 99%.
+    // Quando o dispositivo informa um nível maior, volta a valer o lido; nunca anda para trás.
+    class ChargeRun { public int Top, Shown; public DateTime TopAt; }
+    readonly Dictionary<string, ChargeRun> runs = new Dictionary<string, ChargeRun>();
+
+    Reading Progress(string id, Reading r) {
+        if (r == null || !r.Ok) return r;
+        if (r.Charge != Charge.Charging || r.Percent >= 100 || History.StepOf(id) != 10) { runs.Remove(id); return r; }
+        ChargeRun run;
+        if (!runs.TryGetValue(id, out run)) {
+            runs[id] = new ChargeRun { Top = r.Percent, Shown = r.Percent, TopAt = DateTime.Now };
+            return r;
+        }
+        if (r.Percent > run.Top) { run.Top = Math.Max(r.Percent, run.Shown); run.TopAt = DateTime.Now; }
+        int p = (int)Math.Min(99, Math.Floor(run.Top + History.ChargeRate(id) * (DateTime.Now - run.TopAt).TotalHours));
+        p = Math.Max(p, run.Shown);
+        if (p <= r.Percent) { run.Shown = r.Percent; return r; }
+        run.Shown = p;
+        return new Reading { Present = r.Present, Ok = true, Percent = p, Charge = r.Charge, When = r.When, Est = true,
+                             Status = r.Status + " · % estimada" };
     }
 
     // ícone onde mostrar o balão: o do próprio dispositivo, ou o que estiver na bandeja
