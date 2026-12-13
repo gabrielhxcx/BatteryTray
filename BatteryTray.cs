@@ -697,6 +697,24 @@ static class History {
         } catch { }
     }
 
+    // Teclado no cabo: pelo Bluetooth o Windows só informa o nível, não se está carregando. Devolve quando o nível
+    // (contando a leitura atual) passou do maior valor das 2 h anteriores, se ele não caiu desde então; senão
+    // MinValue. Exige leitura anterior a menos de 30 min, para não confundir com uma carga feita longe do BT1,
+    // e o "maior das 2 h" ignora o vaivém 40→50→40 entre dois degraus.
+    public static DateTime LastNewHigh(string id, int pct) {
+        var l = new List<Sample>(Get(id));
+        l.Add(new Sample { T = DateTime.Now, P = pct });
+        int minAfter = int.MaxValue;
+        for (int i = l.Count - 1; i >= 1; i--) {
+            if (l[i].P <= l[i - 1].P) { minAfter = Math.Min(minAfter, l[i].P); continue; }
+            if (minAfter < l[i].P || l[i].T - l[i - 1].T > TimeSpan.FromMinutes(30)) return DateTime.MinValue;
+            int max = -1;
+            for (int j = i - 1; j >= 0 && l[i].T - l[j].T <= TimeSpan.FromHours(2); j--) max = Math.Max(max, l[j].P);
+            return l[i].P > max ? l[i].T : DateTime.MinValue;
+        }
+        return DateTime.MinValue;
+    }
+
     // Ritmo de carga (% por hora): o aprendido ou, sem ele, um padrão de mouse e teclado (cheio em ~2 h 30)
     public static double ChargeRate(string id) {
         double v;
@@ -2043,6 +2061,11 @@ class TrayApp : ApplicationContext {
         foreach (var rd in readers) {
             Reading r;
             if (!res.TryGetValue(rd.Id, out r)) continue;
+            if (rd is KeyboardReader && r.Ok && r.Charge == Charge.Unknown
+                && DateTime.Now - History.LastNewHigh(rd.Id, r.Percent) < TimeSpan.FromMinutes(60)) {
+                r.Charge = r.Percent >= 100 ? Charge.Full : Charge.Charging;
+                r.Status = (r.Charge == Charge.Full ? "Carga completa" : "Carregando") + " (o nível subiu) · " + r.Status;
+            }
             History.Add(rd.Id, r); // o histórico e os avisos usam sempre o valor lido
             var shown = Progress(rd.Id, r);
             last[rd.Id] = shown;
