@@ -64,8 +64,9 @@ static class Hid {
 
     public class Dev { public string Path; public ushort UsagePage, Usage, InLen, OutLen, FeatLen; }
 
-    public static List<Dev> Enumerate(string vid) {
-        var list = new List<Dev>();
+    // Caminhos de todas as coleções HID presentes
+    static List<string> AllPaths() {
+        var list = new List<string>();
         Guid g; HidD_GetHidGuid(out g);
         IntPtr set = SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12);
         try {
@@ -73,23 +74,141 @@ static class Hid {
             for (int i = 0; SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref g, i, ref did); i++) {
                 int req; SetupDiGetDeviceInterfaceDetail(set, ref did, IntPtr.Zero, 0, out req, IntPtr.Zero);
                 IntPtr buf = Marshal.AllocHGlobal(req);
-                string path;
                 try {
                     Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
                     if (!SetupDiGetDeviceInterfaceDetail(set, ref did, buf, req, out req, IntPtr.Zero)) continue;
-                    path = Marshal.PtrToStringAuto(new IntPtr(buf.ToInt64() + 4));
+                    string path = Marshal.PtrToStringAuto(new IntPtr(buf.ToInt64() + 4));
+                    if (path != null) list.Add(path);
                 } finally { Marshal.FreeHGlobal(buf); }
-                if (path == null || path.ToLowerInvariant().IndexOf(vid) < 0) continue;
-                using (var h = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
-                    if (h.IsInvalid) continue;
-                    IntPtr p;
-                    if (!HidD_GetPreparsedData(h, out p)) continue;
-                    CAPS c; HidP_GetCaps(p, out c); HidD_FreePreparsedData(p);
-                    list.Add(new Dev { Path = path, UsagePage = c.UsagePage, Usage = c.Usage, InLen = c.InLen, OutLen = c.OutLen, FeatLen = c.FeatLen });
-                }
             }
         } finally { SetupDiDestroyDeviceInfoList(set); }
         return list;
+    }
+
+    public static List<Dev> Enumerate(string vid) {
+        var list = new List<Dev>();
+        foreach (string path in AllPaths()) {
+            if (path.ToLowerInvariant().IndexOf(vid) < 0) continue;
+            using (var h = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+                if (h.IsInvalid) continue;
+                IntPtr p;
+                if (!HidD_GetPreparsedData(h, out p)) continue;
+                CAPS c; HidP_GetCaps(p, out c); HidD_FreePreparsedData(p);
+                list.Add(new Dev { Path = path, UsagePage = c.UsagePage, Usage = c.Usage, InLen = c.InLen, OutLen = c.OutLen, FeatLen = c.FeatLen });
+            }
+        }
+        return list;
+    }
+
+    // ---- campo padrão de bateria do HID (qualquer marca)
+    [DllImport("hid.dll")] static extern int HidP_GetValueCaps(int type, byte[] caps, ref ushort len, IntPtr p);
+    [DllImport("hid.dll")] static extern int HidP_GetUsageValue(int type, ushort page, ushort link, ushort usage, out uint value, IntPtr p, byte[] report, int len);
+    [DllImport("hid.dll")] static extern bool HidD_GetFeature(SafeFileHandle h, byte[] b, int len);
+    [DllImport("hid.dll")] static extern bool HidD_GetInputReport(SafeFileHandle h, byte[] b, int len);
+    [DllImport("hid.dll")] static extern bool HidD_GetProductString(SafeFileHandle h, byte[] b, int len);
+    const int HidpInput = 0, HidpFeature = 2, HidpOk = 0x00110000, CapSize = 72;
+
+    public class BatCap {
+        public string Path, Id, Name; public int Type, ReportId, LogMin, LogMax, Len; public ushort Page, Usage, Link;
+    }
+
+    // Usos que querem dizer "nível da bateria": Generic Device Controls / Battery Strength (0x06/0x20)
+    // e Battery System / Remaining Capacity ou Absolute State Of Charge (0x85/0x66, 0x85/0x65)
+    static bool IsBattery(ushort page, ushort usage) {
+        return (page == 0x06 && usage == 0x20) || (page == 0x85 && (usage == 0x66 || usage == 0x65));
+    }
+
+    static string VidPid(string path) {
+        string lp = path.ToLowerInvariant();
+        int v = lp.IndexOf("vid_"), p = lp.IndexOf("pid_");
+        if (v < 0 || p < 0 || v + 8 > lp.Length || p + 8 > lp.Length) return null;
+        return lp.Substring(v + 4, 4) + ":" + lp.Substring(p + 4, 4);
+    }
+
+    // Todas as coleções HID que trazem o campo padrão de bateria, uma por aparelho (vid:pid).
+    // skipVid: fabricantes que já têm leitor próprio.
+    public static List<BatCap> BatteryCaps(params string[] skipVid) {
+        var list = new List<BatCap>(); var seen = new HashSet<string>();
+        foreach (string path in AllPaths()) {
+            string lp = path.ToLowerInvariant();
+            string vp = VidPid(path);
+            if (vp == null || seen.Contains(vp)) continue;
+            bool skip = lp.Contains("00001812-0000-1000-8000-00805f9b34fb"); // HID por Bluetooth LE: a bateria já vem pelo Bluetooth
+            foreach (string s in skipVid) if (vp.StartsWith(s)) skip = true;
+            if (skip) continue;
+            using (var h = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+                if (h.IsInvalid) continue;
+                IntPtr p;
+                if (!HidD_GetPreparsedData(h, out p)) continue;
+                try {
+                    CAPS c; HidP_GetCaps(p, out c);
+                    BatCap found = null;
+                    // c.c = valores de entrada, c.i = valores de recurso (feature); o recurso é preferido: dá para pedir na hora
+                    foreach (int type in new[] { HidpFeature, HidpInput }) {
+                        int n = type == HidpFeature ? c.i : c.c;
+                        if (n == 0 || found != null) continue;
+                        var buf = new byte[n * CapSize]; ushort len = (ushort)n;
+                        if (HidP_GetValueCaps(type, buf, ref len, p) != HidpOk) continue;
+                        for (int k = 0; k < len && found == null; k++) {
+                            int o = k * CapSize;
+                            ushort page = BitConverter.ToUInt16(buf, o);
+                            bool range = buf[o + 12] != 0;
+                            ushort usage = BitConverter.ToUInt16(buf, o + 56); // NotRange.Usage (ou Range.UsageMin)
+                            ushort usageMax = range ? BitConverter.ToUInt16(buf, o + 58) : usage;
+                            ushort hit = 0;
+                            for (int u = usage; u <= usageMax && hit == 0; u++) if (IsBattery(page, (ushort)u)) hit = (ushort)u;
+                            if (hit == 0) continue;
+                            int min = BitConverter.ToInt32(buf, o + 40), max = BitConverter.ToInt32(buf, o + 44);
+                            if (max <= min) { min = 0; max = page == 0x06 ? 255 : 100; }
+                            found = new BatCap {
+                                Path = path, Id = vp, Type = type, ReportId = buf[o + 2], Page = page, Usage = hit,
+                                Link = BitConverter.ToUInt16(buf, o + 6), LogMin = min, LogMax = max,
+                                Len = type == HidpFeature ? c.FeatLen : c.InLen
+                            };
+                        }
+                    }
+                    if (found == null) continue;
+                    var nb = new byte[256];
+                    string name = HidD_GetProductString(h, nb, nb.Length) ? System.Text.Encoding.Unicode.GetString(nb).Split('\0')[0].Trim() : "";
+                    found.Name = name != "" ? name : "Dispositivo USB " + vp;
+                    seen.Add(vp); list.Add(found);
+                } finally { HidD_FreePreparsedData(p); }
+            }
+        }
+        return list;
+    }
+
+    // Lê o nível (0-100) da coleção encontrada; -1 se o aparelho não respondeu
+    public static int ReadBattery(BatCap cap) {
+        SafeFileHandle h = CreateFile(cap.Path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h.IsInvalid) { h.Close(); h = CreateFile(cap.Path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); }
+        if (h.IsInvalid) { h.Close(); return -1; }
+        try {
+            IntPtr p;
+            if (!HidD_GetPreparsedData(h, out p)) return -1;
+            try {
+                int result = -1;
+                var t = new Thread(() => {
+                    try {
+                        var b = new byte[Math.Max(2, cap.Len)];
+                        bool ok;
+                        if (cap.Type == HidpFeature) { b[0] = (byte)cap.ReportId; ok = HidD_GetFeature(h, b, b.Length); }
+                        else {
+                            b[0] = (byte)cap.ReportId; ok = HidD_GetInputReport(h, b, b.Length);
+                            // sem "Get Input Report": espera o aparelho mandar o relatório sozinho
+                            int n;
+                            for (int k = 0; !ok && k < 16 && ReadFile(h, b, b.Length, out n, IntPtr.Zero); k++) ok = cap.ReportId == 0 || b[0] == cap.ReportId;
+                        }
+                        uint v;
+                        if (ok && HidP_GetUsageValue(cap.Type, cap.Page, cap.Link, cap.Usage, out v, p, b, b.Length) == HidpOk)
+                            result = (int)Math.Round(((long)v - cap.LogMin) * 100.0 / (cap.LogMax - cap.LogMin));
+                    } catch { }
+                });
+                t.IsBackground = true; t.Start();
+                if (!t.Join(1500)) { CancelIoEx(h, IntPtr.Zero); t.Join(300); }
+                return result < 0 ? -1 : Math.Min(100, result);
+            } finally { HidD_FreePreparsedData(p); }
+        } finally { h.Close(); }
     }
 
     public static SafeFileHandle Open(string path, bool overlapped) {
@@ -333,6 +452,69 @@ class BleReader : DeviceReader {
         return ToReading(null);
     }
     public override Reading Read() { return From(BleBattery.All()); }
+}
+
+// Controles XInput (Xbox e compatíveis, de qualquer marca), pela API do próprio Windows. Só consulta: nada é enviado.
+// O XInput informa a bateria em 4 faixas (vazia, baixa, média, cheia), não em porcentagem.
+class XInputReader : DeviceReader {
+    public const string Prefix = "xinput";
+    [DllImport("xinput1_4.dll")] static extern int XInputGetState(int user, byte[] state);
+    [DllImport("xinput1_4.dll")] static extern int XInputGetBatteryInformation(int user, byte devType, byte[] info);
+    readonly int slot;
+    public XInputReader(int slot) {
+        this.slot = slot; Id = Prefix + slot; Name = "Controle Xbox (XInput " + (slot + 1) + ")";
+        Short = slot == 0 ? "Xbox" : "Xbox " + (slot + 1);
+    }
+
+    static bool Connected(int slot) {
+        try { return XInputGetState(slot, new byte[16]) == 0; } catch { return false; } // sem xinput1_4.dll: nenhum
+    }
+
+    // Posições (0-3) com controle conectado agora
+    public static List<int> Slots() {
+        var list = new List<int>();
+        for (int i = 0; i < 4; i++) if (Connected(i)) list.Add(i);
+        return list;
+    }
+
+    public override Reading Read() {
+        if (!Connected(slot)) return new Reading { Status = "Controle desconectado" };
+        var info = new byte[2];
+        try { if (XInputGetBatteryInformation(slot, 0, info) != 0) return new Reading { Present = true, Status = "Conectado, sem dado de bateria" }; }
+        catch { return new Reading { Present = true, Status = "Conectado, sem dado de bateria" }; }
+        int type = info[0], lvl = info[1];
+        if (type == 0) return new Reading { Status = "Controle desconectado" };
+        if (type == 1) return new Reading { Present = true, Status = "Com fio (sem bateria)" };
+        if (type != 2 && type != 3) return new Reading { Present = true, Status = "Conectado, bateria desconhecida" };
+        var r = new Reading { Present = true, Ok = true, Charge = Charge.Discharging };
+        r.Percent = lvl == 0 ? 10 : lvl == 1 ? 20 : lvl == 2 ? 50 : 90;
+        string[] faixa = { "vazia", "baixa", "média", "cheia" };
+        r.Status = "Bateria " + faixa[Math.Min(3, lvl)] + " (o XInput só informa 4 faixas)";
+        return r;
+    }
+}
+
+// Qualquer dispositivo USB/2.4G que siga o padrão HID de bateria (Battery Strength ou Battery System),
+// de qualquer marca. Só pede o relatório de bateria que o próprio aparelho declara: nada é escrito nele.
+class HidBatteryReader : DeviceReader {
+    public const string Prefix = "hid:";
+    // fabricantes que já têm leitor próprio (Corsair, Compx/Redragon, Sony)
+    public static readonly string[] Skip = { "1b1c", "25a7", "054c" };
+    readonly string vp;
+    public HidBatteryReader(Hid.BatCap cap) {
+        vp = cap.Id; Id = Prefix + cap.Id; Name = cap.Name;
+        Short = cap.Name.Length > 20 ? cap.Name.Substring(0, 20) : cap.Name;
+    }
+    public Reading From(List<Hid.BatCap> caps) {
+        foreach (var c in caps) {
+            if (c.Id != vp) continue;
+            int p = Hid.ReadBattery(c);
+            if (p < 0) return new Reading { Present = true, Status = "Conectado, sem resposta de bateria" };
+            return new Reading { Present = true, Ok = true, Percent = Math.Max(0, p), Status = "USB (padrão HID)" };
+        }
+        return new Reading { Status = "Desconectado" };
+    }
+    public override Reading Read() { return From(Hid.BatteryCaps(Skip)); }
 }
 
 // Teclado Redragon K618. No modo BT1 (FN+1) ele é Bluetooth LE ("BT5.0 KB") e o Windows informa a bateria.
@@ -771,6 +953,7 @@ static class History {
     // garantido ("mais de X"): ficar S horas sem gastar um degrau quer dizer que gasta menos de degrau/S por hora.
     public static string Estimate(string id, Reading r) {
         if (r == null || !r.Ok || r.Charge == Charge.Full) return null;
+        if (id.StartsWith(XInputReader.Prefix)) return null; // só 4 faixas: não dá para medir ritmo
         bool chg = r.Charge == Charge.Charging;
         if (chg ? r.Percent >= 100 : r.Percent <= 0) return null;
         if (r.Est) return "cheio em ≈ " + Fmt((100 - r.Percent) / ChargeRate(id));
@@ -1133,6 +1316,8 @@ class Flyout : Form {
     static string TagOf(string id) {
         string t;
         if (Tags.TryGetValue(id, out t)) return t;
+        if (id.StartsWith(XInputReader.Prefix)) return "jogo";
+        if (id.StartsWith(HidBatteryReader.Prefix)) return "usb";
         return id.StartsWith(BleReader.Prefix) ? "bluetooth" : null;
     }
 
@@ -2035,21 +2220,59 @@ class TrayApp : ApplicationContext {
         ThreadPool.QueueUserWorkItem(delegate {
             var res = new Dictionary<string, Reading>();
             List<BleBattery.Info> found;
+            var fresh = new List<DeviceReader>(); // controles XInput e aparelhos HID com bateria vistos pela primeira vez
             lock (hidLock) {
                 try { found = BleBattery.All(); } catch { found = new List<BleBattery.Info>(); }
+                List<Hid.BatCap> caps;
+                try { caps = Hid.BatteryCaps(HidBatteryReader.Skip); } catch { caps = new List<Hid.BatCap>(); }
                 foreach (var rd in list) {
-                    try { var br = rd as BleReader; res[rd.Id] = br != null ? br.From(found) : rd.Read(); }
+                    try {
+                        var br = rd as BleReader; var hr = rd as HidBatteryReader;
+                        res[rd.Id] = br != null ? br.From(found) : hr != null ? hr.From(caps) : rd.Read();
+                    }
+                    catch (Exception ex) { res[rd.Id] = new Reading { Status = "Erro: " + ex.Message }; }
+                }
+                try { fresh = Discover(list, found, caps); } catch { }
+                foreach (var rd in fresh) {
+                    try { var hr = rd as HidBatteryReader; res[rd.Id] = hr != null ? hr.From(caps) : rd.Read(); }
                     catch (Exception ex) { res[rd.Id] = new Reading { Status = "Erro: " + ex.Message }; }
                 }
             }
-            try { fly.BeginInvoke((MethodInvoker)delegate { Apply(res, found); }); } catch { }
+            try { fly.BeginInvoke((MethodInvoker)delegate { Apply(res, found, fresh); }); } catch { }
         });
     }
 
-    void Apply(Dictionary<string, Reading> res, List<BleBattery.Info> found) {
+    // Controles XInput e aparelhos USB com o padrão HID de bateria que ainda não têm leitor
+    public static List<DeviceReader> Discover(List<DeviceReader> known, List<BleBattery.Info> ble, List<Hid.BatCap> caps) {
+        var ids = new HashSet<string>(); foreach (var rd in known) ids.Add(rd.Id);
+        var fresh = new List<DeviceReader>();
+        // um controle Xbox por Bluetooth LE já aparece pelo Bluetooth, com a porcentagem certa
+        bool xboxBle = false;
+        foreach (var b in ble) if (b.Connected && b.Percent >= 0 && b.Name.IndexOf("Xbox", StringComparison.OrdinalIgnoreCase) >= 0) xboxBle = true;
+        if (!xboxBle)
+            foreach (int s in XInputReader.Slots()) {
+                var x = new XInputReader(s);
+                if (!ids.Contains(x.Id)) fresh.Add(x);
+            }
+        foreach (var c in caps) {
+            var h = new HidBatteryReader(c);
+            if (!ids.Contains(h.Id)) fresh.Add(h);
+        }
+        return fresh;
+    }
+
+    void Apply(Dictionary<string, Reading> res, List<BleBattery.Info> found, List<DeviceReader> fresh) {
         busy = false; fly.Busy = false; fly.Updated = DateTime.Now;
-        // dispositivos Bluetooth LE novos que informam bateria
         bool added = false;
+        // controles e aparelhos USB novos: só entram se responderam alguma coisa útil
+        foreach (var rd in fresh) {
+            Reading r;
+            if (FindReader(rd.Id) != null || !res.TryGetValue(rd.Id, out r) || !r.Present) continue;
+            if (rd is HidBatteryReader && !r.Ok) continue; // declara bateria mas não informa: não ocupa lugar na bandeja
+            readers.Add(rd);
+            added = true;
+        }
+        // dispositivos Bluetooth LE novos que informam bateria
         foreach (var b in found) {
             if (b.Percent < 0 || b.Id == "" || BleReader.Excluded(b.Name)) continue;
             string id = BleReader.Prefix + b.Id;
@@ -2174,15 +2397,24 @@ static class Program {
         if (args.Length > 0 && args[0] == "--test") {
             if (AttachConsole(-1 /* ATTACH_PARENT_PROCESS */)) Console.WriteLine(); // pula a linha do prompt
             History.Load();
-            foreach (var rd in new DeviceReader[] { new CorsairReader(), new CompxMouseReader(), new KeyboardReader(), new DualShockReader() }) {
+            var fixos = new List<DeviceReader> { new CorsairReader(), new CompxMouseReader(), new KeyboardReader(), new DualShockReader() };
+            var ble = BleBattery.All();
+            List<Hid.BatCap> caps;
+            try { caps = Hid.BatteryCaps(HidBatteryReader.Skip); } catch { caps = new List<Hid.BatCap>(); }
+            foreach (var c in caps)
+                Console.WriteLine("Padrão HID de bateria: " + c.Name + " (" + c.Id + ", uso " + c.Page.ToString("X2") + "/" + c.Usage.ToString("X2") +
+                                  ", " + (c.Type == 2 ? "feature" : "input") + " " + c.ReportId + ", faixa " + c.LogMin + "-" + c.LogMax + ")");
+            var todos = new List<DeviceReader>(fixos);
+            todos.AddRange(TrayApp.Discover(fixos, ble, caps));
+            foreach (var rd in todos) {
                 Reading r;
-                try { r = rd.Read(); } catch (Exception ex) { r = new Reading { Status = "Erro: " + ex.Message }; }
+                try { var hr = rd as HidBatteryReader; r = hr != null ? hr.From(caps) : rd.Read(); } catch (Exception ex) { r = new Reading { Status = "Erro: " + ex.Message }; }
                 string est = History.Estimate(rd.Id, r);
                 Console.WriteLine(rd.Name + ": " + (r.Ok ? r.Percent + "% (" + r.Charge + ") " : "") + r.Status + (est != null ? " | " + est : ""));
             }
-            foreach (var b in BleBattery.All())
+            foreach (var b in ble)
                 if (b.Percent >= 0 && !BleReader.Excluded(b.Name))
-                    Console.WriteLine("Bluetooth " + b.Name + ": " + b.Percent + "% (" + (b.Connected ? "conectado" : "desconectado") + ")");
+                    Console.WriteLine("Bluetooth" + b.Name + ": " + b.Percent + "% (" + (b.Connected ? "conectado" : "desconectado") + ")");
             return;
         }
         if (args.Length > 1 && args[0] == "--snap") {
