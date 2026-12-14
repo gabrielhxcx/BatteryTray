@@ -602,13 +602,25 @@ static class KeyboardListener {
     static void Log(string line) {
         lock (sync) {
             try {
-                Directory.CreateDirectory(Path.GetDirectoryName(LogPath));
-                var fi = new FileInfo(LogPath);
-                if (fi.Exists && fi.Length > 1024 * 1024) File.Copy(LogPath, LogPath + ".old", true);
-                if (fi.Exists && fi.Length > 1024 * 1024) File.Delete(LogPath);
-                File.AppendAllText(LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + line + Environment.NewLine);
+                LogFile.Append(LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + line);
             } catch { }
         }
+    }
+}
+
+// Logs com tamanho travado: quando o arquivo chega à metade do limite, vira ".old" (substituindo o anterior)
+// e um novo começa. Arquivo atual + ".old" nunca passam de Max.
+static class LogFile {
+    public const long Max = 512 * 1024;
+    public static void Append(string path, string line) {
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        var fi = new FileInfo(path);
+        if (fi.Exists && fi.Length >= Max / 2) {
+            string old = path + ".old";
+            if (File.Exists(old)) File.Delete(old);
+            File.Move(path, old);
+        }
+        File.AppendAllText(path, line + Environment.NewLine);
     }
 }
 
@@ -683,10 +695,7 @@ static class Voice {
     public static void Log(string line) {
         lock (logLock) {
             try {
-                Directory.CreateDirectory(Path.GetDirectoryName(LogPath));
-                var fi = new FileInfo(LogPath);
-                if (fi.Exists && fi.Length > 256 * 1024) File.Delete(LogPath);
-                File.AppendAllText(LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + line + Environment.NewLine);
+                LogFile.Append(LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + line);
             } catch { }
         }
     }
@@ -836,7 +845,7 @@ static class History {
         try {
             Directory.CreateDirectory(Settings.Dir);
             var fi = new FileInfo(FilePath);
-            if (fi.Exists && fi.Length > 512 * 1024) Rewrite();
+            if (fi.Exists && fi.Length >= LogFile.Max) Rewrite();
             else File.AppendAllText(FilePath, Line(id, s) + Environment.NewLine);
         } catch { }
     }
@@ -847,6 +856,11 @@ static class History {
         var lines = new List<string>();
         foreach (var kv in data) foreach (var s in kv.Value) lines.Add(Line(kv.Key, s));
         lines.Sort(string.CompareOrdinal);
+        // Teto rígido: depois de tirar o que passou de 48 h, se ainda passar de 3/4 do limite,
+        // descarta as linhas mais antigas (sobra folga para não reescrever a cada leitura)
+        long size = 0; int first = lines.Count;
+        while (first > 0 && size + lines[first - 1].Length + 2 <= LogFile.Max * 3 / 4) { first--; size += lines[first].Length + 2; }
+        if (first > 0) lines.RemoveRange(0, first);
         File.WriteAllLines(FilePath, lines.ToArray());
     }
 
