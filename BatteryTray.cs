@@ -831,16 +831,18 @@ static class History {
         if (r == null || !r.Ok) return;
         var l = List(id);
         var s = new Sample { T = DateTime.Now, P = r.Percent, C = r.Charge == Charge.Charging || r.Charge == Charge.Full };
+        double dt = 0;
         if (l.Count > 0) {
             var e = l[l.Count - 1];
             if (e.P == s.P && e.C == s.C && s.T - e.T < TimeSpan.FromMinutes(5)) return; // nada mudou: não repete
+            dt = Math.Min(0.5, (s.T - e.T).TotalHours);
         }
         l.Add(s);
         DateTime min = DateTime.Now - Keep;
         while (l.Count > 0 && l[0].T < min) l.RemoveAt(0);
         if (r.Charge != Charge.Full) {
             var t = Analyze(id, s.C);
-            if (t != null && t.Rate > 0) Learn(id, s.C, t.Rate);
+            if (t != null && t.Cross > 0) Learn(id, s.C, t.Cross, dt);
         }
         try {
             Directory.CreateDirectory(Settings.Dir);
@@ -881,11 +883,17 @@ static class History {
         } catch { }
     }
 
-    static void Learn(string id, bool chg, double rate) {
-        double old;
+    // Média que anda devagar (metade do caminho em ~7 h de uso), para um trecho curto ou uma oscilação do
+    // nível não trocar o ritmo guardado de uma vez. Só grava ritmo.txt quando muda 2% do que está nele.
+    static readonly Dictionary<string, double> saved = new Dictionary<string, double>();
+    static void Learn(string id, bool chg, double rate, double hours) {
+        double old, disk;
         string k = RateKey(id, chg);
-        if (learned.TryGetValue(k, out old) && Math.Abs(old - rate) < old * 0.05) return;
+        if (learned.TryGetValue(k, out old)) rate = old + (rate - old) * Math.Min(1, hours / 10);
         learned[k] = rate;
+        if (!saved.TryGetValue(k, out disk) && old > 0) disk = old;
+        if (disk > 0 && Math.Abs(disk - rate) < disk * 0.02) return;
+        saved[k] = rate;
         try {
             var lines = new List<string>();
             foreach (var kv in learned) lines.Add(kv.Key + ";" + kv.Value.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture));
@@ -895,9 +903,10 @@ static class History {
     }
 
     // Teclado no cabo: pelo Bluetooth o Windows só informa o nível, não se está carregando. Devolve quando o nível
-    // (contando a leitura atual) passou do maior valor das 2 h anteriores, se ele não caiu desde então; senão
+    // (contando a leitura atual) passou do maior valor dos 45 min anteriores, se ele não caiu desde então; senão
     // MinValue. Exige leitura anterior a menos de 30 min, para não confundir com uma carga feita longe do BT1,
-    // e o "maior das 2 h" ignora o vaivém 40→50→40 entre dois degraus.
+    // e o "maior dos 45 min" ignora o vaivém 40→50→40 entre dois degraus. Com 2 h a carga não aparecia quando a
+    // bateria tinha caído rápido (estava em 70% há 2 h e ligou no cabo em 30%); com 30 min o vaivém já engana.
     public static DateTime LastNewHigh(string id, int pct) {
         var l = new List<Sample>(Get(id));
         l.Add(new Sample { T = DateTime.Now, P = pct });
@@ -906,7 +915,7 @@ static class History {
             if (l[i].P <= l[i - 1].P) { minAfter = Math.Min(minAfter, l[i].P); continue; }
             if (minAfter < l[i].P || l[i].T - l[i - 1].T > TimeSpan.FromMinutes(30)) return DateTime.MinValue;
             int max = -1;
-            for (int j = i - 1; j >= 0 && l[i].T - l[j].T <= TimeSpan.FromHours(2); j--) max = Math.Max(max, l[j].P);
+            for (int j = i - 1; j >= 0 && l[i].T - l[j].T <= TimeSpan.FromMinutes(45); j--) max = Math.Max(max, l[j].P);
             return l[i].P > max ? l[i].T : DateTime.MinValue;
         }
         return DateTime.MinValue;
@@ -918,7 +927,8 @@ static class History {
         return learned.TryGetValue(RateKey(id, true), out v) && v > 0 ? v : 40;
     }
 
-    class Trend { public double Rate; public double SinceCross; public int Crossings; }
+    // Rate: ritmo para a estimativa; Cross: só o das viradas (o que se aprende); Level: nível suavizado
+    class Trend { public double Rate, Cross, SinceCross, Level; public int Crossings; }
 
     // Anda pelo trecho atual de descarga (ou carga) e conta as viradas de nível. Mouse e teclado só informam
     // em degraus de 10% e às vezes oscilam entre dois degraus: o nível filtrado só anda num sentido, então
@@ -929,31 +939,61 @@ static class History {
         if (l.Count == 0) return null;
         var last = l[l.Count - 1];
         if (last.C != chg) return null;
-        int start = l.Count - 1;
-        for (int i = l.Count - 2; i >= 0; i--) {
-            var s = l[i]; var nx = l[i + 1];
-            if (s.C != chg) break;
-            if (chg ? s.P > nx.P + 15 : s.P + 15 < nx.P) break; // salto ao contrário: carregou ou gastou longe do app
-            start = i;
+        int first = l.Count - 1;
+        while (first > 0 && l[first - 1].C == chg) first--;
+        // Salto ao contrário (carregou ou gastou longe do app) começa outro trecho. Compara com o maior (ou menor)
+        // nível da hora anterior, não com a leitura anterior: o teclado oscila 30→50→30 e isso não é recarga.
+        int start = first;
+        for (int i = first + 1; i < l.Count; i++) {
+            int ext = l[i - 1].P;
+            for (int j = i - 1; j >= start && l[i].T - l[j].T <= TimeSpan.FromHours(1); j--)
+                ext = chg ? Math.Min(ext, l[j].P) : Math.Max(ext, l[j].P);
+            if (chg ? l[i].P + 15 < ext : l[i].P > ext + 15) start = i;
         }
         var t = new Trend();
+        int n = l.Count - start;
+        var a = new double[n]; // tempo de uso acumulado em cada leitura do trecho
         int lvl = l[start].P, firstLvl = lvl;
-        double active = 0, firstCross = -1, lastCross = 0;
-        for (int i = start + 1; i < l.Count; i++) {
-            double dt = (l[i].T - l[i - 1].T).TotalHours;
-            if (dt <= 0.5) active += dt;
-            int p = l[i].P;
+        double firstCross = -1, lastCross = 0;
+        for (int k = 1; k < n; k++) {
+            double dt = (l[start + k].T - l[start + k - 1].T).TotalHours;
+            a[k] = a[k - 1] + (dt <= 0.5 ? dt : 0);
+            int p = l[start + k].P;
             if (chg ? p > lvl : p < lvl) {
-                lvl = p; lastCross = active; t.Crossings++;
-                if (firstCross < 0) { firstCross = active; firstLvl = p; }
+                lvl = p; lastCross = a[k]; t.Crossings++;
+                if (firstCross < 0) { firstCross = a[k]; firstLvl = p; }
             }
         }
+        double active = a[n - 1];
         double gap = (DateTime.Now - last.T).TotalHours;
         if (gap > 0 && gap <= 0.5) active += gap;
         t.SinceCross = active - lastCross; // sem virada: desde o começo do trecho
         double span = lastCross - firstCross;
-        if (t.Crossings >= 2 && span >= 0.33 && Math.Abs(lvl - firstLvl) >= 3) t.Rate = Math.Abs(lvl - firstLvl) / span;
+        if (t.Crossings >= 2 && span >= 0.33 && Math.Abs(lvl - firstLvl) >= 3) t.Cross = Math.Abs(lvl - firstLvl) / span;
+        t.Rate = t.Cross;
+        t.Level = Smooth(l, start, a, n - 1);
+        // Degraus de 10%: o nível vem da tensão da pilha, que cai bem mais rápido na metade de baixo. O ritmo do
+        // trecho todo fica lento demais no fim; vale o mais rápido entre ele e o tempo que o nível suavizado levou
+        // para cair os últimos 10%. Só descarregando: na carga o fim é que é mais lento.
+        if (!chg && StepOf(id) == 10) {
+            for (int k = n - 2; k >= 0; k--) {
+                if (a[n - 1] - a[k] < 0.5) continue;
+                double v = Smooth(l, start, a, k);
+                if (v - t.Level >= 10) { t.Rate = Math.Max(t.Rate, (v - t.Level) / (a[n - 1] - a[k])); break; }
+            }
+        }
         return t;
+    }
+
+    // Nível médio da meia hora de uso até a leitura k, pesado pelo tempo que cada leitura valeu: tira o vaivém
+    // entre dois degraus (30→40→30 vira ~33%)
+    static double Smooth(List<Sample> l, int start, double[] a, int k) {
+        double sum = 0, w = 0;
+        for (int j = k; j >= 0 && a[k] - a[j] <= 0.5; j--) {
+            double d = j < k ? a[j + 1] - a[j] : 1.0 / 60;
+            sum += l[start + j].P * d; w += d;
+        }
+        return sum / w;
     }
 
     // Tamanho do degrau das leituras: 10 quando o dispositivo só informa múltiplos de 10
@@ -972,14 +1012,18 @@ static class History {
         if (chg ? r.Percent >= 100 : r.Percent <= 0) return null;
         if (r.Est) return "cheio em ≈ " + Fmt((100 - r.Percent) / ChargeRate(id));
         var t = Analyze(id, chg);
+        int step = StepOf(id);
         double togo = chg ? 100 - r.Percent : r.Percent;
+        // Em degraus de 10%, o nível suavizado diz melhor onde está entre dois degraus (o 30% pode ser 25 ou 35)
+        if (!chg && step == 10 && t != null && t.Level > 0) togo = Math.Min(togo + 5, Math.Max(togo - 5, t.Level));
         double rate = 0;
         if (t != null && t.Rate > 0) rate = t.Rate;
         else learned.TryGetValue(RateKey(id, chg), out rate);
-        double bound = t != null && t.SinceCross >= 0.5 ? togo * t.SinceCross / StepOf(id) : 0;
+        double bound = t != null && t.SinceCross >= 0.5 ? togo * t.SinceCross / step : 0;
+        bool coarse = step == 10; // degrau grande: estimativa de meia em meia hora, sem fingir precisão
         if (rate > 0 && togo / rate >= bound) {
             double left = togo / rate;
-            return chg ? "cheio em ≈ " + Fmt(left) : "≈ " + Fmt(left) + " restantes";
+            return chg ? "cheio em ≈ " + Fmt(left, coarse) : "≈ " + Fmt(left, coarse) + " restantes";
         }
         if (bound <= 0) return null;
         if (bound >= 10) bound = Math.Floor(bound); // é um mínimo: não arredonda para cima
@@ -992,10 +1036,16 @@ static class History {
         return est.Replace(" restantes", "").Replace("mais de ", "+").Replace("cheio em ", "cheio ");
     }
 
-    public static string Fmt(double h) {
-        if (h < 1) { int m = Math.Max(5, (int)Math.Round(h * 60 / 5) * 5); return m >= 60 ? "1 h" : m + " min"; }
+    public static string Fmt(double h) { return Fmt(h, false); }
+
+    // coarse: de 1 h a 10 h arredonda para 30 min e abaixo de 1 h para 15 min
+    public static string Fmt(double h, bool coarse) {
+        if (h < 1) {
+            int q = coarse ? 15 : 5;
+            int m = Math.Max(q, (int)Math.Round(h * 60 / q) * q); return m >= 60 ? "1 h" : m + " min";
+        }
         if (h < 10) {
-            int tm = (int)Math.Round(h * 6) * 10; // arredonda para 10 min
+            int tm = coarse ? (int)Math.Round(h * 2) * 30 : (int)Math.Round(h * 6) * 10; // arredonda para 30 ou 10 min
             int hh = tm / 60, mm = tm % 60;
             return mm == 0 ? hh + " h" : hh + " h " + mm.ToString("00");
         }
