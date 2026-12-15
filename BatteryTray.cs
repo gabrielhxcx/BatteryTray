@@ -830,7 +830,7 @@ static class History {
     public static void Add(string id, Reading r) {
         if (r == null || !r.Ok) return;
         var l = List(id);
-        var s = new Sample { T = DateTime.Now, P = r.Percent, C = r.Charge == Charge.Charging || r.Charge == Charge.Full };
+        var s = new Sample { T = DateTime.Now, P = r.Percent, C = !r.Inferida && (r.Charge == Charge.Charging || r.Charge == Charge.Full) };
         double dt = 0;
         if (l.Count > 0) {
             var e = l[l.Count - 1];
@@ -902,23 +902,39 @@ static class History {
         } catch { }
     }
 
-    // Teclado no cabo: pelo Bluetooth o Windows só informa o nível, não se está carregando. Devolve quando o nível
-    // (contando a leitura atual) passou do maior valor dos 45 min anteriores, se ele não caiu desde então; senão
-    // MinValue. Exige leitura anterior a menos de 30 min, para não confundir com uma carga feita longe do BT1,
-    // e o "maior dos 45 min" ignora o vaivém 40→50→40 entre dois degraus. Com 2 h a carga não aparecia quando a
-    // bateria tinha caído rápido (estava em 70% há 2 h e ligou no cabo em 30%); com 30 min o vaivém já engana.
-    public static DateTime LastNewHigh(string id, int pct) {
+    // Teclado no cabo: pelo Bluetooth o Windows só informa o nível (que vem da tensão), não se está carregando.
+    // Devolve a hora da última subida de uma carga ainda em andamento, ou MinValue. Uma subida conta quando passa
+    // do maior nível dos 45 min anteriores (o vaivém 40→50→40 entre dois degraus não passa) com leitura anterior
+    // a menos de 30 min. As subidas seguidas (com degraus parados no meio) formam uma carga, que só vale se juntas
+    // passarem 20 pontos acima de onde começaram: um degrau só (70→80) é o vaivém da tensão, não o cabo.
+    // Qualquer queda depois da última subida encerra a carga. Quem chama ainda exige que a última subida seja
+    // recente: parado no mesmo nível não há como saber se ainda está no cabo.
+    public static DateTime ChargeRise(string id, int pct) {
         var l = new List<Sample>(Get(id));
         l.Add(new Sample { T = DateTime.Now, P = pct });
-        int minAfter = int.MaxValue;
-        for (int i = l.Count - 1; i >= 1; i--) {
-            if (l[i].P <= l[i - 1].P) { minAfter = Math.Min(minAfter, l[i].P); continue; }
-            if (minAfter < l[i].P || l[i].T - l[i - 1].T > TimeSpan.FromMinutes(30)) return DateTime.MinValue;
-            int max = -1;
-            for (int j = i - 1; j >= 0 && l[i].T - l[j].T <= TimeSpan.FromMinutes(45); j--) max = Math.Max(max, l[j].P);
-            return l[i].P > max ? l[i].T : DateTime.MinValue;
+        int i = l.Count - 1, minAfter = int.MaxValue;
+        while (i >= 1 && l[i].P <= l[i - 1].P) { minAfter = Math.Min(minAfter, l[i].P); i--; }
+        if (i < 1 || minAfter < l[i].P) return DateTime.MinValue;
+        int b = HighBefore(l, i);
+        if (b < 0 || l[i].P <= b) return DateTime.MinValue;
+        int k = i;
+        while (true) {
+            int j = k - 1;
+            while (j >= 1 && l[j].P == l[j - 1].P && l[j].T - l[j - 1].T <= TimeSpan.FromMinutes(30)) j--;
+            if (j < 1 || l[j].P >= l[k].P || l[j].P <= l[j - 1].P) break;
+            int bj = HighBefore(l, j);
+            if (bj < 0 || l[j].P <= bj) break;
+            k = j;
         }
-        return DateTime.MinValue;
+        return l[i].P - HighBefore(l, k) >= 20 ? l[i].T : DateTime.MinValue;
+    }
+
+    // Maior nível dos 45 min antes de l[i], ou -1 se a leitura anterior tem mais de 30 min
+    static int HighBefore(List<Sample> l, int i) {
+        if (l[i].T - l[i - 1].T > TimeSpan.FromMinutes(30)) return -1;
+        int max = -1;
+        for (int j = i - 1; j >= 0 && l[i].T - l[j].T <= TimeSpan.FromMinutes(45); j--) max = Math.Max(max, l[j].P);
+        return max;
     }
 
     // Ritmo de carga (% por hora): o aprendido ou, sem ele, um padrão de mouse e teclado (cheio em ~2 h 30)
@@ -1010,6 +1026,7 @@ static class History {
         if (id.StartsWith(XInputReader.Prefix)) return null; // só 4 faixas: não dá para medir ritmo
         bool chg = r.Charge == Charge.Charging;
         if (chg ? r.Percent >= 100 : r.Percent <= 0) return null;
+        if (r.Inferida) return null; // nível inflado pela tensão do cabo: não dá para dizer quando enche
         if (r.Est) return "cheio em ≈ " + Fmt((100 - r.Percent) / ChargeRate(id));
         var t = Analyze(id, chg);
         int step = StepOf(id);
@@ -2350,14 +2367,15 @@ class TrayApp : ApplicationContext {
             Reading r;
             if (!res.TryGetValue(rd.Id, out r)) continue;
             if (rd is KeyboardReader && r.Ok && r.Charge == Charge.Unknown
-                && DateTime.Now - History.LastNewHigh(rd.Id, r.Percent) < TimeSpan.FromMinutes(60)) {
-                // no cabo o teclado já informa 100% antes de encher (a tensão de carga infla o nível):
-                // fica "carregando", sem aviso de carga completa
+                && DateTime.Now - History.ChargeRise(rd.Id, r.Percent) < TimeSpan.FromMinutes(15)) {
+                // 15 min: na carga o teclado sobe um degrau a cada 2 a 9 min; parado mais que isso, o cabo saiu
+                // ou chegou em 100% (no cabo ele já marca 100% antes de encher, pela tensão): aí deixa de dizer
+                // "carregando" em vez de chutar. Sem aviso de carga completa, que ele não informa.
                 r.Charge = Charge.Charging;
                 r.Inferida = true;
                 r.Status = "Carregando (o nível subiu" + (r.Percent >= 100 ? "; no cabo o teclado marca 100% antes de encher" : "") + ") · " + r.Status;
             }
-            History.Add(rd.Id, r); // o histórico e os avisos usam sempre o valor lido
+            History.Add(rd.Id, r); // carga deduzida entra no histórico como lida (sem carga): não vira ritmo aprendido
             var shown = Progress(rd.Id, r);
             last[rd.Id] = shown;
             Draw(rd.Id, EnsureIcon(rd), shown, Tip(rd, shown));
@@ -2383,7 +2401,7 @@ class TrayApp : ApplicationContext {
 
     Reading Progress(string id, Reading r) {
         if (r == null || !r.Ok) return r;
-        if (r.Charge != Charge.Charging || r.Percent >= 100 || History.StepOf(id) != 10) { runs.Remove(id); return r; }
+        if (r.Charge != Charge.Charging || r.Inferida || r.Percent >= 100 || History.StepOf(id) != 10) { runs.Remove(id); return r; }
         ChargeRun run;
         if (!runs.TryGetValue(id, out run)) {
             runs[id] = new ChargeRun { Top = r.Percent, Shown = r.Percent, TopAt = DateTime.Now };
