@@ -232,11 +232,15 @@ abstract class DeviceReader {
     public string Id, Name, Short;
     public bool Supported = true;
     public abstract Reading Read();
+    // informa se está no cabo e responde rápido: o CableWatch consulta várias vezes por segundo
+    public virtual bool HasCable { get { return false; } }
 }
 
 // Corsair Slipstream (Virtuoso RGB Wireless etc.) - protocolo "Bragi"
 class CorsairReader : DeviceReader {
     public CorsairReader() { Id = "corsair"; Name = "Headset Corsair Virtuoso"; Short = "Headset"; }
+
+    public override bool HasCable { get { return true; } }
 
     public override Reading Read() {
         Hid.Dev dev = null;
@@ -246,8 +250,12 @@ class CorsairReader : DeviceReader {
 
         using (var fs = new FileStream(Hid.Open(dev.Path, true), FileAccess.ReadWrite, 1, true)) {
             int st, lvl = Get(fs, dev, 0x0F, out st);
+            // a resposta não diz a que pergunta pertence: com outro programa consultando o receptor (iCUE), o estado da
+            // carga (1 a 3) já chegou no lugar do nível e virou 0%. Só aceita um nível tão baixo se ele se repetir.
+            for (int k = 0; k < 3 && st == 0 && lvl <= 3; k++) lvl = Get(fs, dev, 0x0F, out st);
             if (st != 0) return new Reading { Present = true, Status = st < 0 ? "Sem resposta do headset" : "Headset desligado ou fora de alcance" };
             int st2, chg = Get(fs, dev, 0x10, out st2);
+            if (st2 != 0 || chg < 1 || chg > 3) chg = Get(fs, dev, 0x10, out st2); // às vezes a primeira resposta não vem: sem repetir, o "carregando" piscaria
             var r = new Reading { Present = true, Ok = true, Percent = Math.Max(0, Math.Min(100, (lvl + 5) / 10)) };
             r.Charge = st2 != 0 ? Charge.Unknown : chg == 1 ? Charge.Charging : chg == 2 ? Charge.Discharging : chg == 3 ? Charge.Full : Charge.Unknown;
             r.Status = r.Charge == Charge.Charging ? "Carregando" : r.Charge == Charge.Full ? "Carga completa" : "Conectado";
@@ -275,6 +283,8 @@ class CorsairReader : DeviceReader {
 // Redragon / Compx (dongle 25A7:FA07 e similares): comando 0x04 via Feature 0x08, resposta no Input 0x09
 class CompxMouseReader : DeviceReader {
     public CompxMouseReader() { Id = "mouse"; Name = "Mouse Redragon Storm Pro"; Short = "Mouse"; }
+
+    public override bool HasCable { get { return true; } }
 
     public override Reading Read() {
         var devs = Hid.Enumerate("vid_25a7");
@@ -335,6 +345,8 @@ class CompxMouseReader : DeviceReader {
 // nível 0-8 na bateria (escala do DS4Windows), 0-11 no cabo, bit 0x10 = cabo conectado.
 class DualShockReader : DeviceReader {
     public DualShockReader() { Id = "ds4"; Name = "Controle PS4 DualShock 4"; Short = "Controle"; }
+
+    public override bool HasCable { get { return true; } }
 
     public override Reading Read() {
         Hid.Dev dev = null;
@@ -2227,6 +2239,62 @@ class MsgWindow : NativeWindow {
     }
 }
 
+// ---------------------------------------------------------------- Vigia do cabo
+// Decide quem consultar a cada meio segundo, para o "carregando" aparecer e sumir assim que o cabo entra ou sai,
+// sem esperar a leitura completa (30 s por padrão). Só a thread da tela usa esta classe.
+class CableWatch {
+    class State { public DateTime Checked; public int Fails; }
+    readonly Dictionary<string, State> states = new Dictionary<string, State>();
+    DateTime boost; // até quando olhar todos, porque o Windows avisou que algo foi ligado ou desligado
+
+    State Of(string id) { State st; if (!states.TryGetValue(id, out st)) states[id] = st = new State(); return st; }
+
+    public void Boost(DateTime now) { boost = now.AddSeconds(10); foreach (var st in states.Values) st.Fails = 0; }
+
+    // Respondendo: sempre. Dormindo, desligado ou PC parado há 2 min: a cada 5 s, porque a espera é longa e para
+    // deixar o dispositivo descansar. Sem receptor: só quando o Windows avisar de uma conexão.
+    public bool Due(string id, Reading last, DateTime now, bool idle) {
+        if (last == null) return false; // a primeira leitura completa ainda não chegou
+        var st = Of(id);
+        bool hot = now < boost;
+        if (!last.Present && !hot) return false;
+        bool slow = !hot && (idle || !last.Ok) || st.Fails >= 3;
+        double since = (now - st.Checked).TotalSeconds;
+        if (slow && since >= 0 && since < 5) return false;
+        st.Checked = now;
+        return true;
+    }
+
+    // O cabo mudou? Uma leitura que falhou não diz nada: quem decide é a leitura completa.
+    public bool Changed(string id, Reading last, Reading r) {
+        var st = Of(id);
+        if (!r.Ok) { st.Fails++; return false; }
+        st.Fails = 0;
+        return Differs(last, r);
+    }
+
+    public static bool Differs(Reading last, Reading r) {
+        return r.Ok && r.Charge != Charge.Unknown && (last == null || !last.Ok || last.Charge != r.Charge);
+    }
+
+    // Lê e, se o cabo mudou, lê outra vez na hora: só vale se as duas concordam
+    public static Reading Check(DeviceReader rd, Reading last) {
+        try {
+            var r = rd.Read();
+            if (!Differs(last, r)) return r;
+            var again = rd.Read();
+            return again.Ok && again.Charge == r.Charge ? again : new Reading { Present = r.Present };
+        } catch (Exception ex) { return new Reading { Status = "Erro: " + ex.Message }; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public int Size; public uint Time; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO i);
+    public static bool Idle() {
+        var i = new LASTINPUTINFO(); i.Size = Marshal.SizeOf(i);
+        return GetLastInputInfo(ref i) && unchecked((uint)Environment.TickCount - i.Time) > 120000;
+    }
+}
+
 // ---------------------------------------------------------------- Aplicativo
 class TrayApp : ApplicationContext {
     readonly List<DeviceReader> readers = new List<DeviceReader> { new CorsairReader(), new CompxMouseReader(), new KeyboardReader(), new DualShockReader() };
@@ -2239,6 +2307,8 @@ class TrayApp : ApplicationContext {
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer pinTimer = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer devTimer = new System.Windows.Forms.Timer { Interval = 1500 }; // espera o dispositivo terminar de conectar
+    readonly System.Windows.Forms.Timer cableTimer = new System.Windows.Forms.Timer { Interval = 500 };
+    readonly CableWatch cables = new CableWatch();
     readonly System.Windows.Forms.Timer resumeTimer = new System.Windows.Forms.Timer { Interval = 5000 }; // ao acordar: espera USB e Bluetooth voltarem
     readonly Flyout fly = new Flyout();
     readonly ContextMenuStrip menu;
@@ -2249,7 +2319,7 @@ class TrayApp : ApplicationContext {
     static readonly int[] Starts = { 30, 20, 15, 10, 0 };  // opções "avisar a partir de" (0 = nunca)
     static readonly int[] Intervals = { 10, 30, 60, 120, 300 };
     const string CompactKey = "*compact";
-    bool busy, again;
+    bool busy, again, checking;
     int shownCount = -1;
 
     public TrayApp() {
@@ -2269,7 +2339,7 @@ class TrayApp : ApplicationContext {
         UpdateTray();
 
         msg = new MsgWindow();
-        msg.DeviceChanged += delegate { devTimer.Stop(); devTimer.Start(); };
+        msg.DeviceChanged += delegate { devTimer.Stop(); devTimer.Start(); cables.Boost(DateTime.Now); CheckCables(); };
         msg.HotKey += TogglePanel;
         if (settings.Hotkey && !msg.SetHotkey(true)) Voice.Log("atalho Ctrl+Alt+B já está em uso por outro programa");
         devTimer.Tick += delegate { devTimer.Stop(); RefreshNow(); };
@@ -2280,6 +2350,8 @@ class TrayApp : ApplicationContext {
         timer.Interval = settings.Interval * 1000;
         timer.Tick += delegate { RefreshNow(); };
         timer.Start();
+        cableTimer.Tick += delegate { CheckCables(); };
+        cableTimer.Start();
         // reforça o "sempre na frente" do painel fixado a cada 2 s
         pinTimer.Interval = 2000;
         pinTimer.Tick += delegate { if (fly.Pinned) fly.KeepOnTop(); };
@@ -2539,9 +2611,42 @@ class TrayApp : ApplicationContext {
                     try { var hr = rd as HidBatteryReader; res[rd.Id] = hr != null ? hr.From(caps) : rd.Read(); }
                     catch (Exception ex) { res[rd.Id] = new Reading { Status = "Erro: " + ex.Message }; }
                 }
+                // ainda com o hidLock: as leituras chegam à tela na ordem em que foram feitas (ver CheckCables)
+                try { fly.BeginInvoke((MethodInvoker)delegate { Apply(res, found, fresh); }); } catch { }
             }
-            try { fly.BeginInvoke((MethodInvoker)delegate { Apply(res, found, fresh); }); } catch { }
         });
+    }
+
+    // Consulta rápida do cabo (mouse, headset e controle), fora da leitura completa. Cada um aparece assim que responde.
+    void CheckCables() {
+        if (checking || busy) return; // a leitura completa já está olhando todos
+        var now = DateTime.Now; bool idle = CableWatch.Idle();
+        var due = new List<KeyValuePair<DeviceReader, Reading>>();
+        foreach (var rd in readers) {
+            Reading r; last.TryGetValue(rd.Id, out r);
+            if (rd.HasCable && cables.Due(rd.Id, r, now, idle)) due.Add(new KeyValuePair<DeviceReader, Reading>(rd, r));
+        }
+        if (due.Count == 0) return;
+        checking = true;
+        ThreadPool.QueueUserWorkItem(delegate {
+            foreach (var kv in due) {
+                var rd = kv.Key;
+                lock (hidLock) {
+                    var r = CableWatch.Check(rd, kv.Value);
+                    try { fly.BeginInvoke((MethodInvoker)delegate { OnCable(rd, r); }); } catch { }
+                }
+            }
+            try { fly.BeginInvoke((MethodInvoker)delegate { checking = false; }); } catch { }
+        });
+    }
+
+    void OnCable(DeviceReader rd, Reading r) {
+        Reading old; last.TryGetValue(rd.Id, out old);
+        if (!cables.Changed(rd.Id, old, r)) return;
+        Show(rd, r);
+        UpdateTray();
+        Alerts(rd, r);
+        Repaint();
     }
 
     // Controles XInput, AirPods e aparelhos USB com o padrão HID de bateria que ainda não têm leitor
@@ -2588,12 +2693,7 @@ class TrayApp : ApplicationContext {
         if (added) SortReaders();
         foreach (var rd in readers) {
             Reading r;
-            if (!res.TryGetValue(rd.Id, out r)) continue;
-            History.Add(rd.Id, r); // a leitura crua; a carga deduzida do teclado vem depois e não vira ritmo aprendido
-            if (rd is KeyboardReader) KeyboardReader.Steady(r);
-            var shown = Progress(rd.Id, r);
-            last[rd.Id] = shown;
-            Draw(rd.Id, EnsureIcon(rd), shown, Tip(rd, shown));
+            if (res.TryGetValue(rd.Id, out r)) Show(rd, r);
         }
         if (added) foreach (var ni in icons.Values) ni.Visible = false; // reaparecem na ordem certa
         UpdateTray();
@@ -2601,10 +2701,22 @@ class TrayApp : ApplicationContext {
             Reading r;
             if (res.TryGetValue(rd.Id, out r) && r.Ok) Alerts(rd, r);
         }
+        Repaint();
+        if (again) RefreshNow();
+    }
+
+    void Show(DeviceReader rd, Reading r) {
+        History.Add(rd.Id, r); // a leitura crua; a carga deduzida do teclado vem depois e não vira ritmo aprendido
+        if (rd is KeyboardReader) KeyboardReader.Steady(r);
+        var shown = Progress(rd.Id, r);
+        last[rd.Id] = shown;
+        Draw(rd.Id, EnsureIcon(rd), shown, Tip(rd, shown));
+    }
+
+    void Repaint() {
         int count = fly.Visibles().Count;
         if (count != shownCount) { shownCount = count; fly.Relayout(); }
         else if (fly.Visible) fly.Invalidate();
-        if (again) RefreshNow();
     }
 
     // Mouse e teclado (degraus de 10%) podem não atualizar o nível enquanto carregam: o mouse Redragon fica
@@ -2677,7 +2789,7 @@ class TrayApp : ApplicationContext {
     protected override void ExitThreadCore() {
         SystemEvents.PowerModeChanged -= OnPowerMode;
         AirPods.Changed -= OnAirPods; AirPods.Stop();
-        timer.Stop(); pinTimer.Stop(); devTimer.Stop(); resumeTimer.Stop();
+        timer.Stop(); pinTimer.Stop(); devTimer.Stop(); resumeTimer.Stop(); cableTimer.Stop();
         msg.Close();
         foreach (var ni in icons.Values) { ni.Visible = false; ni.Dispose(); }
         compact.Visible = false; compact.Dispose();

@@ -15,6 +15,9 @@ Código aberto (licença MIT): um arquivo C# só, sem dependências, sem interne
 | AirPods e fones Beats com chip da Apple | Bluetooth | Escuta o anúncio Bluetooth LE que o próprio fone transmite (fabricante `0x004C`, tipo `0x07`): nível dos dois fones e do estojo, em passos de 10%. Testado com AirPods 3 (`004C:2013`) |
 | Outros dispositivos Bluetooth LE | Qualquer um pareado que informe bateria (fone, mouse, caneta…) | Igual ao teclado: a porcentagem que o Windows já guarda. Aparecem sozinhos na primeira leitura em que informam bateria |
 
+### Cabo ligado ou retirado: aparece em cerca de 1 segundo
+Mouse, headset e controle de PS4 informam se estão no cabo. Além da leitura completa (a cada 30 segundos, por padrão), o BatteryTray consulta só esses três a cada meio segundo. Uma mudança só aparece se duas leituras seguidas concordarem. Com o dispositivo dormindo, ou com o PC sem uso há 2 minutos, a consulta passa a ser a cada 5 segundos, para ele poder descansar. O teclado não informa o cabo (veja abaixo), e os AirPods avisam sozinhos.
+
 ### Teclado K618: só no modo BT1
 A bateria só aparece com o teclado no modo **BT1 (FN+1)**. Nesse modo ele é Bluetooth LE e informa a bateria pelo serviço padrão (GATT `0x180F`). O Windows lê esse valor sozinho, e é o mesmo número que aparece em Configurações > Bluetooth. O BatteryTray só consulta esse valor e não envia nada ao teclado.
 
