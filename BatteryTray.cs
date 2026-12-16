@@ -692,21 +692,33 @@ class KeyboardReader : DeviceReader {
         if (!r.Ok) return;
         DateTime rise, now = DateTime.Now;
         int raw = r.Percent;
-        int p = History.Steady(History.Get("keyboard"), raw, now, out rise);
-        if (p != raw) r.Status += " · oscilando, leitura de agora: " + raw + "%";
+        var hist = History.Get("keyboard");
+        int p = History.Steady(hist, raw, now, out rise);
+        string reading = p != raw ? " · oscilando, leitura de agora: " + raw + "%" : "";
         r.Percent = p;
+        if (r.Charge != Charge.Unknown) { r.Status += reading; return; }
+        // No cabo: carga desde o degrau que ficou 2 min sem cair (ver History.Cable). O nível lido vem inflado pela
+        // tensão de carga (chega a 100% em minutos), então a porcentagem sai do nível de antes do cabo e sobe pelo
+        // ritmo de carga, até 99% e nunca acima do lido. Ao tirar o cabo o nível cai e volta a valer o lido.
+        var run = History.Cable(hist, raw, now);
+        if (run != null) {
+            int est = (int)Math.Floor(run.Before + History.ChargeRate("keyboard") * (now - run.Start).TotalHours);
+            r.Percent = Math.Max(run.Before, Math.Min(99, Math.Min(raw, est)));
+            r.Charge = Charge.Charging;
+            r.Inferida = true;
+            r.Est = true;
+            r.Status = "Carregando (no cabo desde " + run.Start.ToString("HH:mm") + ") · % estimada a partir de " + run.Before +
+                       "%, leitura de agora: " + raw + "% (no cabo o teclado informa a mais) · " + r.Status;
+            return;
+        }
         // 15 min: na carga o teclado sobe um degrau a cada 2 a 9 min; parado mais que isso, o cabo saiu
         // ou chegou em 100% (no cabo ele já marca 100% antes de encher, pela tensão): aí deixa de dizer
         // "carregando" em vez de chutar. Sem aviso de carga completa, que ele não informa.
-        if (r.Charge != Charge.Unknown) return;
-        bool sure = now - rise < TimeSpan.FromMinutes(15);
-        // O cabo não aparece no Windows no modo BT1 (nenhum aparelho USB novo): sem a recarga confirmada (dois
-        // degraus), o primeiro degrau acima do maior nível dos 45 min anteriores já diz "carregando", como provável.
-        if (!sure && now - History.FirstStep(History.Get("keyboard"), raw, now) >= TimeSpan.FromMinutes(15)) return;
+        r.Status += reading;
+        if (now - rise >= TimeSpan.FromMinutes(15)) return;
         r.Charge = Charge.Charging;
         r.Inferida = true;
-        r.Status = (sure ? "Carregando (o nível subiu" : "Carregando, provável (o nível subiu um degrau") +
-                   (Math.Max(p, raw) >= 100 ? "; no cabo o teclado marca 100% antes de encher" : "") + ") · " + r.Status;
+        r.Status = "Carregando (o nível subiu" + (p >= 100 ? "; no cabo o teclado marca 100% antes de encher" : "") + ") · " + r.Status;
     }
     public static BleBattery.Info FindBle() { return BleBattery.Find("BT5.0 KB", "K618"); }
     // Leitura do modo BT1, ou null se o teclado não está conectado nele
@@ -1153,23 +1165,37 @@ static class History {
         return steps >= 2 && l[i].P - b >= 20 && l[i].T - first >= TimeSpan.FromMinutes(2);
     }
 
-    // Hora do último degrau que passou do maior nível dos 45 min anteriores (com leitura anterior a menos de 30 min),
-    // se o nível não caiu abaixo dele desde então; senão MinValue. Só olha os últimos 15 min. A tensão que se recupera
-    // volta ao nível de antes, mas não passa dele (o vaivém 40→50→40 não conta). Sinal mais fraco que o de Steady:
-    // serve só para dizer "carregando" mais cedo, e o nível firme continua saindo de Steady.
-    // Uma queda funda isolada (30 pontos ou mais, que volta logo na leitura seguinte) é leitura falsa e não encerra.
-    public static DateTime FirstStep(List<Sample> l, int pct, DateTime now) {
+    // Teclado no cabo (modo BT1): o cabo não aparece no Windows e o nível vem da tensão, que no cabo sobe um degrau
+    // por minuto até 100% antes de a bateria encher (histórico de 16/12: 70→80→90 em 1 min, 100 em 5 min; ao tirar o
+    // cabo, volta ao nível de verdade). Sem cabo, o vaivém da tensão também sobe (40→50→60 em 1 min e meio), mas
+    // volta a cair em seguida. Por isso conta como cabo um degrau acima do maior nível dos 45 min anteriores (com
+    // leitura anterior a menos de 30 min) que fica 2 min sem o nível cair. Degraus seguidos sem queda formam uma carga
+    // só, que acaba na primeira queda (ou depois de 4 h). Uma queda funda isolada (30 pontos ou mais, que volta na
+    // leitura seguinte ou dura menos de 90 s) é leitura falsa e não encerra.
+    public class CableRun { public DateTime Start, LastStep; public int Before; }
+    public static CableRun Cable(List<Sample> l, int pct, DateTime now) {
         var v = new List<Sample>(l); // a leitura de agora pode já estar na lista
         if (v.Count == 0 || v[v.Count - 1].P != pct || now - v[v.Count - 1].T > TimeSpan.FromMinutes(5))
             v.Add(new Sample { T = now, P = pct });
+        CableRun run = null;
         int low = 101; // menor nível depois da leitura i
-        for (int i = v.Count - 1; i >= 1 && now - v[i].T <= TimeSpan.FromMinutes(15); i--) {
+        for (int i = v.Count - 1; i >= 1 && now - v[i].T <= TimeSpan.FromHours(4); i--) {
             int h = HighBefore(v, i);
-            if (h >= 0 && v[i].P > h) return low >= v[i].P ? v[i].T : DateTime.MinValue;
-            bool glitch = i + 1 < v.Count && v[i - 1].P - v[i].P >= 30 && v[i + 1].P >= v[i - 1].P - 20;
+            if (h >= 0 && v[i].P > h) {
+                if (low < v[i].P) break; // caiu depois deste degrau: a carga acabou (ou nem era o cabo)
+                if (run == null) run = new CableRun { LastStep = v[i].T };
+                run.Start = v[i].T;
+                // nível de antes do cabo: o de antes das subidas seguidas que levaram a este degrau
+                int j = i;
+                while (j >= 1 && v[j - 1].P < v[j].P && v[j].T - v[j - 1].T <= TimeSpan.FromMinutes(30)) j--;
+                run.Before = j < i ? v[j].P : v[i - 1].P;
+            }
+            if (v[i].T - v[i - 1].T > TimeSpan.FromMinutes(30)) break;
+            bool deep = v[i - 1].P - v[i].P >= 30;
+            bool glitch = deep && (i + 1 < v.Count ? v[i + 1].P >= v[i - 1].P - 20 : now - v[i].T < TimeSpan.FromSeconds(90));
             if (!glitch) low = Math.Min(low, v[i].P);
         }
-        return DateTime.MinValue;
+        return run != null && now - run.Start >= TimeSpan.FromMinutes(2) ? run : null;
     }
 
     // Maior nível dos 45 min antes de l[i], ou -1 se a leitura anterior tem mais de 30 min
