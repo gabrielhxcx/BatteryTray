@@ -1080,11 +1080,13 @@ static class History {
     // firme (a oscilação da tensão vai até 20) ou quando sobe em degraus seguidos (ver StepRise). Daí o nível
     // acompanha a subida até a primeira queda, que encerra a recarga. Quem chama ainda exige que a última subida
     // seja recente: parado no mesmo nível não há como saber se ainda está no cabo.
+    // Se em 45 min passar do topo de antes dessa queda, foi só uma oscilação no meio da recarga, que continua: fora
+    // do cabo a tensão cai e não passaria dele.
     // Uma queda de 30 pontos ou mais (já veio 1% com a bateria cheia) só vale depois de durar 90 s.
     public static int Steady(List<Sample> l, int pct, DateTime now, out DateTime rise) {
         rise = DateTime.MinValue;
         var v = new List<Sample>(); // as leituras que valem, terminando na de agora (que pode já estar na lista)
-        int held = -1, from = 0; bool rising = false;
+        int held = -1, from = 0, top = 101; bool rising = false; DateTime topAt = DateTime.MinValue;
         for (int i = 0; i <= l.Count; i++) {
             var s = i < l.Count ? l[i] : new Sample { T = now, P = pct };
             if (now - s.T > TimeSpan.FromHours(12)) continue;
@@ -1096,8 +1098,8 @@ static class History {
             v.Add(s);
             int p = s.P;
             if (held < 0) { held = p; continue; }
-            if (p < held) { held = p; rising = false; rise = DateTime.MinValue; }
-            else if (p > held && (rising || p - held >= 30 || StepRise(v))) {
+            if (p < held) { if (rising) { top = held; topAt = s.T; } held = p; rising = false; rise = DateTime.MinValue; }
+            else if (p > held && (rising || p - held >= 30 || p > top && s.T - topAt <= TimeSpan.FromMinutes(45) || StepRise(v, 0, v.Count - 1))) {
                 // subiu durante um buraco sem leitura: recarregou, mas não se sabe se ainda está no cabo.
                 // Só volta a dizer que carrega se subir mais 20 pontos à vista.
                 bool gap = s.T - v[v.Count - 2].T > TimeSpan.FromMinutes(30);
@@ -1109,20 +1111,20 @@ static class History {
         return held;
     }
 
-    // A última leitura completa uma subida em degraus? Cada degrau precisa passar do maior nível dos 45 min
+    // A leitura i completa uma subida em degraus? Cada degrau precisa passar do maior nível dos 45 min
     // anteriores (o vaivém 40→50→40 entre dois degraus não passa), com leitura anterior a menos de 30 min, e
     // dois ou mais degraus seguidos (com paradas no meio) precisam somar 20 pontos. Um salto só, mesmo de 20,
     // pode ser a tensão se recuperando, e também quando as leituras o pegam no meio (já foi 70→80→90 em 30 s, sem
     // cabo): por isso os degraus precisam de 2 min entre o primeiro e o último.
-    static bool StepRise(List<Sample> l) {
-        int i = l.Count - 1, k = i, steps = 0, b = -1;
+    static bool StepRise(List<Sample> l, int start, int i) {
+        int k = i, steps = 0, b = -1;
         DateTime first = l[i].T;
-        while (k >= 1 && l[k].P > l[k - 1].P) {
+        while (k > start && l[k].P > l[k - 1].P) {
             int h = HighBefore(l, k);
             if (h < 0 || l[k].P <= h) break;
             b = h; steps++; first = l[k].T;
             k--;
-            while (k >= 1 && l[k].P == l[k - 1].P && l[k].T - l[k - 1].T <= TimeSpan.FromMinutes(30)) k--;
+            while (k > start && l[k].P == l[k - 1].P && l[k].T - l[k - 1].T <= TimeSpan.FromMinutes(30)) k--;
         }
         return steps >= 2 && l[i].P - b >= 20 && l[i].T - first >= TimeSpan.FromMinutes(2);
     }
@@ -1157,23 +1159,30 @@ static class History {
         while (first > 0 && l[first - 1].C == chg) first--;
         // Salto ao contrário (carregou ou gastou longe do app) começa outro trecho. Compara com o maior (ou menor)
         // nível da hora anterior, não com a leitura anterior: o teclado oscila 30→50→30 e isso não é recarga.
-        int start = first;
+        // O teclado não informa o cabo e recarrega em degraus de 10, que não chegam a esse salto: também é outro
+        // trecho quando sobe em degraus seguidos (StepRise) ou 30 pontos acima do menor nível firme do trecho.
+        bool coarse = !chg && StepOf(id) == 10;
+        int start = first, low = coarse ? Held(l, first) : 0;
         for (int i = first + 1; i < l.Count; i++) {
             int ext = l[i - 1].P;
             for (int j = i - 1; j >= start && l[i].T - l[j].T <= TimeSpan.FromHours(1); j--)
                 ext = chg ? Math.Min(ext, l[j].P) : Math.Max(ext, l[j].P);
-            if (chg ? l[i].P + 15 < ext : l[i].P > ext + 15) start = i;
+            if (chg ? l[i].P + 15 < ext : l[i].P > ext + 15) { start = i; if (coarse) low = Held(l, i); continue; }
+            if (!coarse) continue;
+            if (l[i].P > l[i - 1].P && (l[i].P - low >= 30 || StepRise(l, start, i))) { start = i; low = Held(l, i); }
+            else low = Math.Min(low, Held(l, i));
         }
         var t = new Trend();
         int n = l.Count - start;
         var a = new double[n]; // tempo de uso acumulado em cada leitura do trecho
         int lvl = l[start].P, firstLvl = lvl;
-        double firstCross = -1, lastCross = 0;
+        double firstCross = -1, lastCross = 0, stepRate = 0; // stepRate: ritmo do último degrau completo
         for (int k = 1; k < n; k++) {
             double dt = (l[start + k].T - l[start + k - 1].T).TotalHours;
             a[k] = a[k - 1] + (dt <= 0.5 ? dt : 0);
-            int p = l[start + k].P;
+            int p = coarse ? Held(l, start + k) : l[start + k].P;
             if (chg ? p > lvl : p < lvl) {
+                if (firstCross >= 0 && a[k] - lastCross >= 0.5) stepRate = Math.Abs(p - lvl) / (a[k] - lastCross);
                 lvl = p; lastCross = a[k]; t.Crossings++;
                 if (firstCross < 0) { firstCross = a[k]; firstLvl = p; }
             }
@@ -1187,16 +1196,21 @@ static class History {
         t.Rate = t.Cross;
         t.Level = Smooth(l, start, a, n - 1);
         // Degraus de 10%: o nível vem da tensão da pilha, que cai bem mais rápido na metade de baixo. O ritmo do
-        // trecho todo fica lento demais no fim; vale o mais rápido entre ele e o tempo que o nível suavizado levou
-        // para cair os últimos 10%. Só descarregando: na carga o fim é que é mais lento.
-        if (!chg && StepOf(id) == 10) {
-            for (int k = n - 2; k >= 0; k--) {
-                if (a[n - 1] - a[k] < 0.5) continue;
-                double v = Smooth(l, start, a, k);
-                if (v - t.Level >= 10) { t.Rate = Math.Max(t.Rate, (v - t.Level) / (a[n - 1] - a[k])); break; }
-            }
-        }
+        // trecho todo fica lento demais no fim; vale o mais rápido entre ele e o do último degrau completo, medido de
+        // virada a virada. Só descarregando: na carga o fim é que é mais lento.
+        if (coarse) t.Rate = Math.Max(t.Rate, stepRate);
         return t;
+    }
+
+    // Maior nível nos 10 min seguintes a l[i]: em degraus de 10%, uma queda só conta depois de durar isso. A tensão
+    // do teclado afunda até 20 pontos por segundos (e já veio 1% por engano); contar na hora deixaria o menor nível
+    // do trecho baixo demais, e a estimativa acharia que ele está parado ali há horas.
+    static int Held(List<Sample> l, int i) {
+        int max = l[i].P;
+        for (int j = i + 1; j < l.Count && l[j].T - l[i].T <= TimeSpan.FromMinutes(10); j++) max = Math.Max(max, l[j].P);
+        if (DateTime.Now - l[i].T < TimeSpan.FromMinutes(10)) // ainda não durou: vale o nível de antes
+            for (int j = i - 1; j >= 0 && l[i].T - l[j].T <= TimeSpan.FromMinutes(10); j--) max = Math.Max(max, l[j].P);
+        return max;
     }
 
     // Nível médio da meia hora de uso até a leitura k, pesado pelo tempo que cada leitura valeu: tira o vaivém
