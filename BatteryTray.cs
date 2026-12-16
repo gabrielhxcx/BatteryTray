@@ -690,22 +690,34 @@ class KeyboardReader : DeviceReader {
     // O histórico guarda a leitura crua.
     public static void Steady(Reading r) {
         if (!r.Ok) return;
-        DateTime rise;
-        int p = History.Steady(History.Get("keyboard"), r.Percent, DateTime.Now, out rise);
-        if (p != r.Percent) r.Status += " · oscilando, leitura de agora: " + r.Percent + "%";
+        DateTime rise, now = DateTime.Now;
+        int raw = r.Percent;
+        int p = History.Steady(History.Get("keyboard"), raw, now, out rise);
+        if (p != raw) r.Status += " · oscilando, leitura de agora: " + raw + "%";
         r.Percent = p;
         // 15 min: na carga o teclado sobe um degrau a cada 2 a 9 min; parado mais que isso, o cabo saiu
         // ou chegou em 100% (no cabo ele já marca 100% antes de encher, pela tensão): aí deixa de dizer
         // "carregando" em vez de chutar. Sem aviso de carga completa, que ele não informa.
-        if (r.Charge != Charge.Unknown || DateTime.Now - rise >= TimeSpan.FromMinutes(15)) return;
+        if (r.Charge != Charge.Unknown) return;
+        bool sure = now - rise < TimeSpan.FromMinutes(15);
+        // O cabo não aparece no Windows no modo BT1 (nenhum aparelho USB novo): sem a recarga confirmada (dois
+        // degraus), o primeiro degrau acima do maior nível dos 45 min anteriores já diz "carregando", como provável.
+        if (!sure && now - History.FirstStep(History.Get("keyboard"), raw, now) >= TimeSpan.FromMinutes(15)) return;
         r.Charge = Charge.Charging;
         r.Inferida = true;
-        r.Status = "Carregando (o nível subiu" + (p >= 100 ? "; no cabo o teclado marca 100% antes de encher" : "") + ") · " + r.Status;
+        r.Status = (sure ? "Carregando (o nível subiu" : "Carregando, provável (o nível subiu um degrau") +
+                   (Math.Max(p, raw) >= 100 ? "; no cabo o teclado marca 100% antes de encher" : "") + ") · " + r.Status;
+    }
+    public static BleBattery.Info FindBle() { return BleBattery.Find("BT5.0 KB", "K618"); }
+    // Leitura do modo BT1, ou null se o teclado não está conectado nele
+    public static Reading FromBle(BleBattery.Info ble) {
+        if (ble == null || ble.Percent < 0 || !ble.Connected) return null;
+        return new Reading { Present = true, Ok = true, Percent = ble.Percent, Status = "Bluetooth (BT1)" + Since(ble.Updated) };
     }
     public override Reading Read() {
-        var ble = BleBattery.Find("BT5.0 KB", "K618");
-        if (ble != null && ble.Percent >= 0 && ble.Connected)
-            return new Reading { Present = true, Ok = true, Percent = ble.Percent, Status = "Bluetooth (BT1)" + Since(ble.Updated) };
+        var ble = FindBle();
+        var bt = FromBle(ble);
+        if (bt != null) return bt;
         string last = ble != null && ble.Percent >= 0 ? " · última leitura no BT1: " + ble.Percent + "%" + Since(ble.Updated) : "";
         var devs = Hid.Enumerate("vid_25a7&pid_fa70");
         if (devs.Count == 0)
@@ -1139,6 +1151,25 @@ static class History {
             while (k > start && l[k].P == l[k - 1].P && l[k].T - l[k - 1].T <= TimeSpan.FromMinutes(30)) k--;
         }
         return steps >= 2 && l[i].P - b >= 20 && l[i].T - first >= TimeSpan.FromMinutes(2);
+    }
+
+    // Hora do último degrau que passou do maior nível dos 45 min anteriores (com leitura anterior a menos de 30 min),
+    // se o nível não caiu abaixo dele desde então; senão MinValue. Só olha os últimos 15 min. A tensão que se recupera
+    // volta ao nível de antes, mas não passa dele (o vaivém 40→50→40 não conta). Sinal mais fraco que o de Steady:
+    // serve só para dizer "carregando" mais cedo, e o nível firme continua saindo de Steady.
+    // Uma queda funda isolada (30 pontos ou mais, que volta logo na leitura seguinte) é leitura falsa e não encerra.
+    public static DateTime FirstStep(List<Sample> l, int pct, DateTime now) {
+        var v = new List<Sample>(l); // a leitura de agora pode já estar na lista
+        if (v.Count == 0 || v[v.Count - 1].P != pct || now - v[v.Count - 1].T > TimeSpan.FromMinutes(5))
+            v.Add(new Sample { T = now, P = pct });
+        int low = 101; // menor nível depois da leitura i
+        for (int i = v.Count - 1; i >= 1 && now - v[i].T <= TimeSpan.FromMinutes(15); i--) {
+            int h = HighBefore(v, i);
+            if (h >= 0 && v[i].P > h) return low >= v[i].P ? v[i].T : DateTime.MinValue;
+            bool glitch = i + 1 < v.Count && v[i - 1].P - v[i].P >= 30 && v[i + 1].P >= v[i - 1].P - 20;
+            if (!glitch) low = Math.Min(low, v[i].P);
+        }
+        return DateTime.MinValue;
     }
 
     // Maior nível dos 45 min antes de l[i], ou -1 se a leitura anterior tem mais de 30 min
@@ -2308,6 +2339,7 @@ class TrayApp : ApplicationContext {
     readonly System.Windows.Forms.Timer pinTimer = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer devTimer = new System.Windows.Forms.Timer { Interval = 1500 }; // espera o dispositivo terminar de conectar
     readonly System.Windows.Forms.Timer cableTimer = new System.Windows.Forms.Timer { Interval = 500 };
+    readonly System.Windows.Forms.Timer kbTimer = new System.Windows.Forms.Timer { Interval = 5000 };
     readonly CableWatch cables = new CableWatch();
     readonly System.Windows.Forms.Timer resumeTimer = new System.Windows.Forms.Timer { Interval = 5000 }; // ao acordar: espera USB e Bluetooth voltarem
     readonly Flyout fly = new Flyout();
@@ -2319,7 +2351,8 @@ class TrayApp : ApplicationContext {
     static readonly int[] Starts = { 30, 20, 15, 10, 0 };  // opções "avisar a partir de" (0 = nunca)
     static readonly int[] Intervals = { 10, 30, 60, 120, 300 };
     const string CompactKey = "*compact";
-    bool busy, again, checking;
+    bool busy, again, checking, kbChecking;
+    int kbRaw = -1; // último nível do teclado (como o Windows informou) que chegou à tela; -1 = fora do BT1
     int shownCount = -1;
 
     public TrayApp() {
@@ -2352,6 +2385,8 @@ class TrayApp : ApplicationContext {
         timer.Start();
         cableTimer.Tick += delegate { CheckCables(); };
         cableTimer.Start();
+        kbTimer.Tick += delegate { CheckKeyboard(); };
+        kbTimer.Start();
         // reforça o "sempre na frente" do painel fixado a cada 2 s
         pinTimer.Interval = 2000;
         pinTimer.Tick += delegate { if (fly.Pinned) fly.KeepOnTop(); };
@@ -2640,6 +2675,32 @@ class TrayApp : ApplicationContext {
         });
     }
 
+    // O teclado não informa o cabo e fica fora do CableWatch. Mas o nível dele é uma propriedade que o Windows já
+    // guarda, lida sem falar com o teclado: olhar a cada 5 s mostra um degrau novo (e o "carregando" que vem dele)
+    // sem esperar a leitura completa. Só chega à tela quando o nível muda.
+    void CheckKeyboard() {
+        if (kbChecking || busy) return;
+        DeviceReader kb = null;
+        foreach (var rd in readers) if (rd is KeyboardReader) kb = rd;
+        if (kb == null) return;
+        kbChecking = true;
+        ThreadPool.QueueUserWorkItem(delegate {
+            lock (hidLock) { // como no CheckCables: as leituras chegam à tela na ordem em que foram feitas
+                Reading r = null;
+                try { r = KeyboardReader.FromBle(KeyboardReader.FindBle()); } catch { }
+                try { fly.BeginInvoke((MethodInvoker)delegate { kbChecking = false; if (r != null && r.Percent != kbRaw) OnKeyboard(kb, r); }); }
+                catch { kbChecking = false; }
+            }
+        });
+    }
+
+    void OnKeyboard(DeviceReader rd, Reading r) {
+        Show(rd, r);
+        UpdateTray();
+        Alerts(rd, r);
+        Repaint();
+    }
+
     void OnCable(DeviceReader rd, Reading r) {
         Reading old; last.TryGetValue(rd.Id, out old);
         if (!cables.Changed(rd.Id, old, r)) return;
@@ -2707,7 +2768,7 @@ class TrayApp : ApplicationContext {
 
     void Show(DeviceReader rd, Reading r) {
         History.Add(rd.Id, r); // a leitura crua; a carga deduzida do teclado vem depois e não vira ritmo aprendido
-        if (rd is KeyboardReader) KeyboardReader.Steady(r);
+        if (rd is KeyboardReader) { kbRaw = r != null && r.Ok ? r.Percent : -1; KeyboardReader.Steady(r); }
         var shown = Progress(rd.Id, r);
         last[rd.Id] = shown;
         Draw(rd.Id, EnsureIcon(rd), shown, Tip(rd, shown));
@@ -2789,7 +2850,7 @@ class TrayApp : ApplicationContext {
     protected override void ExitThreadCore() {
         SystemEvents.PowerModeChanged -= OnPowerMode;
         AirPods.Changed -= OnAirPods; AirPods.Stop();
-        timer.Stop(); pinTimer.Stop(); devTimer.Stop(); resumeTimer.Stop(); cableTimer.Stop();
+        timer.Stop(); pinTimer.Stop(); devTimer.Stop(); resumeTimer.Stop(); cableTimer.Stop(); kbTimer.Stop();
         msg.Close();
         foreach (var ni in icons.Values) { ni.Visible = false; ni.Dispose(); }
         compact.Visible = false; compact.Dispose();
