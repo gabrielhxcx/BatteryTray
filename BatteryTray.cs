@@ -14,6 +14,9 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
+using Windows.Devices.Bluetooth.Advertisement;
 
 [assembly: AssemblyTitle("BatteryTray")]
 [assembly: AssemblyDescription("Mostra na bandeja do Windows a bateria de headset, mouse e teclado sem fio")]
@@ -229,11 +232,15 @@ abstract class DeviceReader {
     public string Id, Name, Short;
     public bool Supported = true;
     public abstract Reading Read();
+    // informa se está no cabo e responde rápido: o CableWatch consulta várias vezes por segundo
+    public virtual bool HasCable { get { return false; } }
 }
 
 // Corsair Slipstream (Virtuoso RGB Wireless etc.) - protocolo "Bragi"
 class CorsairReader : DeviceReader {
     public CorsairReader() { Id = "corsair"; Name = "Headset Corsair Virtuoso"; Short = "Headset"; }
+
+    public override bool HasCable { get { return true; } }
 
     public override Reading Read() {
         Hid.Dev dev = null;
@@ -243,8 +250,12 @@ class CorsairReader : DeviceReader {
 
         using (var fs = new FileStream(Hid.Open(dev.Path, true), FileAccess.ReadWrite, 1, true)) {
             int st, lvl = Get(fs, dev, 0x0F, out st);
+            // a resposta não diz a que pergunta pertence: com outro programa consultando o receptor (iCUE), o estado da
+            // carga (1 a 3) já chegou no lugar do nível e virou 0%. Só aceita um nível tão baixo se ele se repetir.
+            for (int k = 0; k < 3 && st == 0 && lvl <= 3; k++) lvl = Get(fs, dev, 0x0F, out st);
             if (st != 0) return new Reading { Present = true, Status = st < 0 ? "Sem resposta do headset" : "Headset desligado ou fora de alcance" };
             int st2, chg = Get(fs, dev, 0x10, out st2);
+            if (st2 != 0 || chg < 1 || chg > 3) chg = Get(fs, dev, 0x10, out st2); // às vezes a primeira resposta não vem: sem repetir, o "carregando" piscaria
             var r = new Reading { Present = true, Ok = true, Percent = Math.Max(0, Math.Min(100, (lvl + 5) / 10)) };
             r.Charge = st2 != 0 ? Charge.Unknown : chg == 1 ? Charge.Charging : chg == 2 ? Charge.Discharging : chg == 3 ? Charge.Full : Charge.Unknown;
             r.Status = r.Charge == Charge.Charging ? "Carregando" : r.Charge == Charge.Full ? "Carga completa" : "Conectado";
@@ -272,6 +283,8 @@ class CorsairReader : DeviceReader {
 // Redragon / Compx (dongle 25A7:FA07 e similares): comando 0x04 via Feature 0x08, resposta no Input 0x09
 class CompxMouseReader : DeviceReader {
     public CompxMouseReader() { Id = "mouse"; Name = "Mouse Redragon Storm Pro"; Short = "Mouse"; }
+
+    public override bool HasCable { get { return true; } }
 
     public override Reading Read() {
         var devs = Hid.Enumerate("vid_25a7");
@@ -333,6 +346,8 @@ class CompxMouseReader : DeviceReader {
 class DualShockReader : DeviceReader {
     public DualShockReader() { Id = "ds4"; Name = "Controle PS4 DualShock 4"; Short = "Controle"; }
 
+    public override bool HasCable { get { return true; } }
+
     public override Reading Read() {
         Hid.Dev dev = null;
         foreach (var d in Hid.Enumerate("054c")) {
@@ -390,7 +405,7 @@ static class BleBattery {
     static readonly DEVPROPKEY KeyUpdated   = new DEVPROPKEY("104ea319-6ee2-4701-bd47-8ddbf425bbe5", 7);  // quando o nível foi lido (FILETIME)
     static readonly DEVPROPKEY KeyConnected = new DEVPROPKEY("83da6326-97a6-4088-9453-a1923f573b29", 15); // conectado agora (boolean)
 
-    public class Info { public string Id = "", Name = ""; public int Percent = -1; public bool Connected; public DateTime Updated; }
+    public class Info { public string Id = "", Name = "", Path = ""; public int Percent = -1; public bool Connected; public DateTime Updated; }
 
     static byte[] Get(IntPtr set, ref SP_DEVINFO_DATA d, DEVPROPKEY key) {
         uint type; int req; var buf = new byte[512];
@@ -398,19 +413,23 @@ static class BleBattery {
     }
 
     // Todos os dispositivos BLE emparelhados (Percent = -1 quando o Windows não informa bateria)
-    public static List<Info> All() {
+    public static List<Info> All() { return Scan("BTHLE", false); }
+
+    // Nós de um enumerador do Windows: BTHLE (Bluetooth LE) ou BTHENUM (Bluetooth clássico)
+    public static List<Info> Scan(string enumerator, bool nameless) {
         var list = new List<Info>();
-        IntPtr set = SetupDiGetClassDevsW(IntPtr.Zero, "BTHLE", IntPtr.Zero, 0x6); // DIGCF_PRESENT | DIGCF_ALLCLASSES
+        IntPtr set = SetupDiGetClassDevsW(IntPtr.Zero, enumerator, IntPtr.Zero, 0x6); // DIGCF_PRESENT | DIGCF_ALLCLASSES
         if (set == new IntPtr(-1)) return list;
         try {
             for (int i = 0; ; i++) {
                 var d = new SP_DEVINFO_DATA(); d.cbSize = Marshal.SizeOf(d);
                 if (!SetupDiEnumDeviceInfo(set, i, ref d)) break;
-                var nb = Get(set, ref d, KeyName); if (nb == null) continue;
-                var info = new Info { Name = System.Text.Encoding.Unicode.GetString(nb).Split('\0')[0] };
+                var nb = Get(set, ref d, KeyName); if (nb == null && !nameless) continue;
+                var info = new Info { Name = nb == null ? "" : System.Text.Encoding.Unicode.GetString(nb).Split('\0')[0] };
                 var sb = new System.Text.StringBuilder(400); int req;
                 if (SetupDiGetDeviceInstanceIdW(set, ref d, sb, sb.Capacity, out req)) {
-                    string[] parts = sb.ToString().Split('\\'); // BTHLE\DEV_D48908C51F1F\8&...
+                    info.Path = sb.ToString();
+                    string[] parts = info.Path.Split('\\'); // BTHLE\DEV_D48908C51F1F\8&...
                     info.Id = (parts.Length > 1 ? parts[1] : parts[0]).ToLowerInvariant();
                 }
                 var b = Get(set, ref d, KeyBattery); if (b != null) info.Percent = b[0];
@@ -452,6 +471,151 @@ class BleReader : DeviceReader {
         return ToReading(null);
     }
     public override Reading Read() { return From(BleBattery.All()); }
+}
+
+// AirPods e fones Beats com chip da Apple. O Windows não recebe a bateria deles, mas o próprio fone anuncia o nível
+// por Bluetooth LE (é o que o iPhone usa para mostrar o cartão com a bateria). Aqui só escutamos esses anúncios, e só
+// enquanto o fone está conectado a este PC: nada é enviado a ele.
+// Mensagem (fabricante 0x004C, tipo 0x07): 07 tam 01 modelo(2, LE) estado fones estojo ...; o resto é cifrado.
+//   fones: um nível por metade do byte (0-10 = x10%, 0xF = sem leitura)
+//   estojo: metade baixa = nível; metade alta = carregando (bit 0 = fone da metade baixa, 1 = fone da metade alta, 2 = estojo)
+// O anúncio traz o modelo, mas não o dono: o endereço é aleatório. Por isso o filtro por força do sinal, abaixo.
+static class AirPods {
+    public class Device { public string Id, Name; public int Model; public bool Connected; }
+    public class Level {
+        public int A = -1, B = -1, Case = -1;        // fones e estojo, em %; -1 = sem leitura
+        public bool ChargeA, ChargeB, ChargeCase;
+        public DateTime When, CaseWhen;
+        public ulong Address; public int Rssi;
+    }
+
+    const int MinRssi = -75;  // um aparelho novo precisa estar perto do PC; depois de reconhecido, pode se afastar
+    static readonly object gate = new object();
+    static readonly Dictionary<int, Level> levels = new Dictionary<int, Level>(); // por modelo
+    static HashSet<int> wanted = new HashSet<int>(); // modelos conectados agora
+    static object watcher; // BluetoothLEAdvertisementWatcher; "object" para o Windows sem essa API só falhar em Listen()
+    static string error;
+
+    public static event Action Changed; // primeira leitura, ou nível/carga diferente (chega em outra thread)
+    public static string Error { get { lock (gate) return error; } }
+
+    // Fones da Apple pareados. Liga a escuta se algum estiver conectado e desliga se nenhum estiver.
+    public static List<Device> Scan() {
+        var list = new List<Device>();
+        var nodes = BleBattery.Scan("BTHENUM", true);
+        foreach (var n in nodes) {
+            if (!n.Id.StartsWith("dev_") || n.Name == "") continue;
+            // o modelo está nos nós de serviço: BTHENUM\{uuid}_VID&0001004C_PID&2013\...&D468AAEDF523_C00000000
+            string addr = n.Id.Substring(4).ToUpperInvariant();
+            foreach (var sv in nodes) {
+                string p = sv.Path.ToUpperInvariant();
+                if (!p.Contains("&" + addr + "_")) continue;
+                var m = Regex.Match(p, "_VID&[0-9A-F]{4}004C_PID&(20[0-9A-F]{2})"); // 0x20xx = fones; iPhone e Mac usam outras faixas
+                if (!m.Success) continue;
+                list.Add(new Device { Id = n.Id, Name = n.Name, Connected = n.Connected, Model = Convert.ToInt32(m.Groups[1].Value, 16) });
+                break;
+            }
+        }
+        var on = new HashSet<int>(); foreach (var d in list) if (d.Connected) on.Add(d.Model);
+        lock (gate) {
+            wanted = on;
+            foreach (int k in new List<int>(levels.Keys)) if (!on.Contains(k)) levels.Remove(k); // desconectou: esquece
+            try { if (on.Count > 0) Listen(); else if (watcher != null) StopWatcher(); error = null; }
+            catch (Exception ex) { error = ex.Message; watcher = null; }
+        }
+        return list;
+    }
+
+    public static Level Get(int model) {
+        lock (gate) { Level l; return levels.TryGetValue(model, out l) ? l : null; }
+    }
+
+    public static void Stop() { lock (gate) { wanted = new HashSet<int>(); try { if (watcher != null) StopWatcher(); } catch { } } }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void Listen() {
+        var w = watcher as BluetoothLEAdvertisementWatcher;
+        // se o Bluetooth foi desligado e religado, a escuta para sozinha: começa outra
+        if (w != null && (w.Status == BluetoothLEAdvertisementWatcherStatus.Started || w.Status == BluetoothLEAdvertisementWatcherStatus.Created)) return;
+        w = new BluetoothLEAdvertisementWatcher();
+        w.ScanningMode = BluetoothLEScanningMode.Passive; // só escuta, sem pedir resposta a ninguém
+        w.Received += OnReceived;
+        w.Start();
+        watcher = w;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void StopWatcher() {
+        var w = (BluetoothLEAdvertisementWatcher)watcher; watcher = null;
+        w.Received -= OnReceived;
+        w.Stop();
+    }
+
+    static void OnReceived(BluetoothLEAdvertisementWatcher s, BluetoothLEAdvertisementReceivedEventArgs e) {
+        try {
+            foreach (var m in e.Advertisement.ManufacturerData) {
+                if (m.CompanyId != 0x004C) continue;
+                var b = new byte[m.Data.Length];
+                using (var r = Windows.Storage.Streams.DataReader.FromBuffer(m.Data)) r.ReadBytes(b);
+                if (Accept(b, e.BluetoothAddress, e.RawSignalStrengthInDBm, DateTime.Now)) { var h = Changed; if (h != null) h(); }
+            }
+        } catch { } // um anúncio estranho não pode derrubar o programa
+    }
+
+    // Guarda o anúncio se for de um fone conectado a este PC. true = há algo novo para mostrar.
+    static bool Accept(byte[] b, ulong address, int rssi, DateTime now) {
+        if (b.Length < 8 || b[0] != 0x07 || b[2] != 0x01) return false;
+        int model = b[3] | b[4] << 8;
+        lock (gate) {
+            if (!wanted.Contains(model)) return false;
+            Level old; levels.TryGetValue(model, out old);
+            // outro endereço: pode ser o mesmo fone (o endereço muda sozinho) ou o de outra pessoa, do mesmo modelo
+            if (old == null || old.Address != address) {
+                if (rssi < MinRssi) return false;
+                if (old != null && rssi < old.Rssi - 8 && now - old.When < TimeSpan.FromSeconds(30)) return false;
+            }
+            int flags = b[7] >> 4;
+            var l = new Level { A = Nibble(b[6] & 15), B = Nibble(b[6] >> 4), Case = Nibble(b[7] & 15), When = now, CaseWhen = now, Address = address, Rssi = rssi };
+            l.ChargeA = l.A >= 0 && (flags & 1) != 0; l.ChargeB = l.B >= 0 && (flags & 2) != 0; l.ChargeCase = l.Case >= 0 && (flags & 4) != 0;
+            // o estojo só aparece com um fone dentro ou a tampa aberta: guarda o último nível, com a hora
+            if (l.Case < 0 && old != null) { l.Case = old.Case; l.CaseWhen = old.CaseWhen; }
+            levels[model] = l;
+            return old == null || old.A != l.A || old.B != l.B || old.ChargeA != l.ChargeA || old.ChargeB != l.ChargeB;
+        }
+    }
+    static int Nibble(int n) { return n <= 10 ? n * 10 : -1; }
+}
+
+class AirPodsReader : DeviceReader {
+    public const string Prefix = "airpods:";
+    static readonly TimeSpan Stale = TimeSpan.FromMinutes(15);
+    readonly string devId;
+    public AirPodsReader(AirPods.Device d) {
+        devId = d.Id; Id = Prefix + d.Id; Name = d.Name;
+        Short = d.Name.IndexOf("AirPods", StringComparison.OrdinalIgnoreCase) >= 0 ? "AirPods" : d.Name.Length > 20 ? d.Name.Substring(0, 20) : d.Name;
+    }
+    public override Reading Read() {
+        foreach (var d in AirPods.Scan()) if (d.Id == devId) return From(d, AirPods.Get(d.Model));
+        return new Reading { Status = "Não encontrado" };
+    }
+    static Reading From(AirPods.Device d, AirPods.Level l) {
+        if (!d.Connected) return new Reading { Present = true, Status = "Bluetooth desconectado" };
+        if (l == null) return new Reading { Present = true, Status = AirPods.Error != null ? "Não foi possível escutar o Bluetooth: " + AirPods.Error : "Esperando o fone informar a bateria" };
+        if (DateTime.Now - l.When > Stale) return new Reading { Present = true, Status = "Sem notícia do fone desde" + KeyboardReader.Since(l.When) };
+        if (l.A < 0 && l.B < 0) return new Reading { Present = true, Status = "O fone não informou o nível" };
+
+        // vale o fone com menos bateria entre os que estão em uso; se os dois carregam, o menor dos dois
+        bool useA = l.A >= 0 && !l.ChargeA, useB = l.B >= 0 && !l.ChargeB, all = !useA && !useB;
+        int p = 100;
+        if (l.A >= 0 && (useA || all)) p = Math.Min(p, l.A);
+        if (l.B >= 0 && (useB || all)) p = Math.Min(p, l.B);
+        string buds = l.A < 0 || l.B < 0 ? "Um fone" + (all ? " (carregando)" : "")
+                    : l.A == l.B && l.ChargeA == l.ChargeB ? (all ? "Fones carregando" : "Fones " + l.A + "%")
+                    : "Fones " + l.A + "%" + (l.ChargeA ? " (carregando)" : "") + " e " + l.B + "%" + (l.ChargeB ? " (carregando)" : "");
+        string box = l.Case < 0 ? "" : " · estojo " + l.Case + "%" + (l.ChargeCase ? " (carregando)" : "")
+                   + (DateTime.Now - l.CaseWhen > TimeSpan.FromMinutes(2) ? KeyboardReader.Since(l.CaseWhen) : "");
+        return new Reading { Present = true, Ok = true, Percent = p, Charge = all ? Charge.Charging : Charge.Discharging, Status = buds + box };
+    }
 }
 
 // Controles XInput (Xbox e compatíveis, de qualquer marca), pela API do próprio Windows. Só consulta: nada é enviado.
@@ -522,6 +686,22 @@ class HidBatteryReader : DeviceReader {
 // mostra a última leitura do BT1 e, no modo bandeja, escuta passivamente o receptor (ver KeyboardListener).
 class KeyboardReader : DeviceReader {
     public KeyboardReader() { Id = "keyboard"; Name = "Teclado Redragon K618"; Short = "Teclado"; }
+    // Troca a leitura do momento pelo nível firme e marca a carga deduzida da subida (ver History.Steady).
+    // O histórico guarda a leitura crua.
+    public static void Steady(Reading r) {
+        if (!r.Ok) return;
+        DateTime rise;
+        int p = History.Steady(History.Get("keyboard"), r.Percent, DateTime.Now, out rise);
+        if (p != r.Percent) r.Status += " · oscilando, leitura de agora: " + r.Percent + "%";
+        r.Percent = p;
+        // 15 min: na carga o teclado sobe um degrau a cada 2 a 9 min; parado mais que isso, o cabo saiu
+        // ou chegou em 100% (no cabo ele já marca 100% antes de encher, pela tensão): aí deixa de dizer
+        // "carregando" em vez de chutar. Sem aviso de carga completa, que ele não informa.
+        if (r.Charge != Charge.Unknown || DateTime.Now - rise >= TimeSpan.FromMinutes(15)) return;
+        r.Charge = Charge.Charging;
+        r.Inferida = true;
+        r.Status = "Carregando (o nível subiu" + (p >= 100 ? "; no cabo o teclado marca 100% antes de encher" : "") + ") · " + r.Status;
+    }
     public override Reading Read() {
         var ble = BleBattery.Find("BT5.0 KB", "K618");
         if (ble != null && ble.Percent >= 0 && ble.Connected)
@@ -792,12 +972,12 @@ class Settings {
 }
 
 // ---------------------------------------------------------------- Histórico
-// Guarda as leituras das últimas 48 h em %APPDATA%\BatteryTray\historico.txt, para o gráfico do painel
+// Guarda as leituras dos últimos 14 dias em %APPDATA%\BatteryTray\historico.txt, para o gráfico do painel
 // e a estimativa de tempo restante. Linha: yyyyMMddHHmmss;id;porcentagem;carregando(0/1)
 static class History {
     public class Sample { public DateTime T; public int P; public bool C; }
     static readonly Dictionary<string, List<Sample>> data = new Dictionary<string, List<Sample>>();
-    static readonly TimeSpan Keep = TimeSpan.FromHours(48);
+    static readonly TimeSpan Keep = TimeSpan.FromDays(14);
     static string FilePath { get { return Path.Combine(Settings.Dir, "historico.txt"); } }
 
     public static void Load() {
@@ -830,17 +1010,19 @@ static class History {
     public static void Add(string id, Reading r) {
         if (r == null || !r.Ok) return;
         var l = List(id);
-        var s = new Sample { T = DateTime.Now, P = r.Percent, C = r.Charge == Charge.Charging || r.Charge == Charge.Full };
+        var s = new Sample { T = DateTime.Now, P = r.Percent, C = !r.Inferida && (r.Charge == Charge.Charging || r.Charge == Charge.Full) };
+        double dt = 0;
         if (l.Count > 0) {
             var e = l[l.Count - 1];
             if (e.P == s.P && e.C == s.C && s.T - e.T < TimeSpan.FromMinutes(5)) return; // nada mudou: não repete
+            dt = Math.Min(0.5, (s.T - e.T).TotalHours);
         }
         l.Add(s);
         DateTime min = DateTime.Now - Keep;
         while (l.Count > 0 && l[0].T < min) l.RemoveAt(0);
         if (r.Charge != Charge.Full) {
             var t = Analyze(id, s.C);
-            if (t != null && t.Rate > 0) Learn(id, s.C, t.Rate);
+            if (t != null && t.Cross > 0) Learn(id, s.C, t.Cross, dt);
         }
         try {
             Directory.CreateDirectory(Settings.Dir);
@@ -856,7 +1038,7 @@ static class History {
         var lines = new List<string>();
         foreach (var kv in data) foreach (var s in kv.Value) lines.Add(Line(kv.Key, s));
         lines.Sort(string.CompareOrdinal);
-        // Teto rígido: depois de tirar o que passou de 48 h, se ainda passar de 3/4 do limite,
+        // Teto rígido: depois de tirar o que passou de 14 dias, se ainda passar de 3/4 do limite,
         // descarta as linhas mais antigas (sobra folga para não reescrever a cada leitura)
         long size = 0; int first = lines.Count;
         while (first > 0 && size + lines[first - 1].Length + 2 <= LogFile.Max * 3 / 4) { first--; size += lines[first].Length + 2; }
@@ -881,11 +1063,17 @@ static class History {
         } catch { }
     }
 
-    static void Learn(string id, bool chg, double rate) {
-        double old;
+    // Média que anda devagar (metade do caminho em ~7 h de uso), para um trecho curto ou uma oscilação do
+    // nível não trocar o ritmo guardado de uma vez. Só grava ritmo.txt quando muda 2% do que está nele.
+    static readonly Dictionary<string, double> saved = new Dictionary<string, double>();
+    static void Learn(string id, bool chg, double rate, double hours) {
+        double old, disk;
         string k = RateKey(id, chg);
-        if (learned.TryGetValue(k, out old) && Math.Abs(old - rate) < old * 0.05) return;
+        if (learned.TryGetValue(k, out old)) rate = old + (rate - old) * Math.Min(1, hours / 10);
         learned[k] = rate;
+        if (!saved.TryGetValue(k, out disk) && old > 0) disk = old;
+        if (disk > 0 && Math.Abs(disk - rate) < disk * 0.02) return;
+        saved[k] = rate;
         try {
             var lines = new List<string>();
             foreach (var kv in learned) lines.Add(kv.Key + ";" + kv.Value.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture));
@@ -894,22 +1082,71 @@ static class History {
         } catch { }
     }
 
-    // Teclado no cabo: pelo Bluetooth o Windows só informa o nível, não se está carregando. Devolve quando o nível
-    // (contando a leitura atual) passou do maior valor das 2 h anteriores, se ele não caiu desde então; senão
-    // MinValue. Exige leitura anterior a menos de 30 min, para não confundir com uma carga feita longe do BT1,
-    // e o "maior das 2 h" ignora o vaivém 40→50→40 entre dois degraus.
-    public static DateTime LastNewHigh(string id, int pct) {
-        var l = new List<Sample>(Get(id));
-        l.Add(new Sample { T = DateTime.Now, P = pct });
-        int minAfter = int.MaxValue;
-        for (int i = l.Count - 1; i >= 1; i--) {
-            if (l[i].P <= l[i - 1].P) { minAfter = Math.Min(minAfter, l[i].P); continue; }
-            if (minAfter < l[i].P || l[i].T - l[i - 1].T > TimeSpan.FromMinutes(30)) return DateTime.MinValue;
-            int max = -1;
-            for (int j = i - 1; j >= 0 && l[i].T - l[j].T <= TimeSpan.FromHours(2); j--) max = Math.Max(max, l[j].P);
-            return l[i].P > max ? l[i].T : DateTime.MinValue;
+    // Nível firme do teclado: a menor leitura das últimas 12 h desde a última recarga. O nível vem da tensão da
+    // bateria, que cai com o teclado em uso e se recupera quando ele descansa: perto do fim ele informou 20% e,
+    // 30 s depois, 40%, já com a luz de bateria fraca piscando.
+    public static int Steady(List<Sample> l, int pct, DateTime now) { DateTime rise; return Steady(l, pct, now, out rise); }
+
+    // Também diz se o teclado está no cabo, que o Windows não informa por Bluetooth: rise é a hora da última subida
+    // de uma recarga ainda em andamento, ou MinValue. É recarga quando o nível sobe 30 pontos ou mais acima do nível
+    // firme (a oscilação da tensão vai até 20) ou quando sobe em degraus seguidos (ver StepRise). Daí o nível
+    // acompanha a subida até a primeira queda, que encerra a recarga. Quem chama ainda exige que a última subida
+    // seja recente: parado no mesmo nível não há como saber se ainda está no cabo.
+    // Se em 45 min passar do topo de antes dessa queda, foi só uma oscilação no meio da recarga, que continua: fora
+    // do cabo a tensão cai e não passaria dele.
+    // Uma queda de 30 pontos ou mais (já veio 1% com a bateria cheia) só vale depois de durar 90 s.
+    public static int Steady(List<Sample> l, int pct, DateTime now, out DateTime rise) {
+        rise = DateTime.MinValue;
+        var v = new List<Sample>(); // as leituras que valem, terminando na de agora (que pode já estar na lista)
+        int held = -1, from = 0, top = 101; bool rising = false; DateTime topAt = DateTime.MinValue;
+        for (int i = 0; i <= l.Count; i++) {
+            var s = i < l.Count ? l[i] : new Sample { T = now, P = pct };
+            if (now - s.T > TimeSpan.FromHours(12)) continue;
+            DateTime end = i + 1 < l.Count ? l[i + 1].T : now;
+            if (v.Count > 0 && v[v.Count - 1].P - s.P >= 30 && end - s.T < TimeSpan.FromSeconds(90)) {
+                if (i >= l.Count - 1 && s.P == pct) return held;
+                continue;
+            }
+            v.Add(s);
+            int p = s.P;
+            if (held < 0) { held = p; continue; }
+            if (p < held) { if (rising) { top = held; topAt = s.T; } held = p; rising = false; rise = DateTime.MinValue; }
+            else if (p > held && (rising || p - held >= 30 || p > top && s.T - topAt <= TimeSpan.FromMinutes(45) || StepRise(v, 0, v.Count - 1))) {
+                // subiu durante um buraco sem leitura: recarregou, mas não se sabe se ainda está no cabo.
+                // Só volta a dizer que carrega se subir mais 20 pontos à vista.
+                bool gap = s.T - v[v.Count - 2].T > TimeSpan.FromMinutes(30);
+                if (gap) from = p; else if (!rising) from = held;
+                held = p; rising = true;
+                rise = p - from >= 20 ? s.T : DateTime.MinValue;
+            }
         }
-        return DateTime.MinValue;
+        return held;
+    }
+
+    // A leitura i completa uma subida em degraus? Cada degrau precisa passar do maior nível dos 45 min
+    // anteriores (o vaivém 40→50→40 entre dois degraus não passa), com leitura anterior a menos de 30 min, e
+    // dois ou mais degraus seguidos (com paradas no meio) precisam somar 20 pontos. Um salto só, mesmo de 20,
+    // pode ser a tensão se recuperando, e também quando as leituras o pegam no meio (já foi 70→80→90 em 30 s, sem
+    // cabo): por isso os degraus precisam de 2 min entre o primeiro e o último.
+    static bool StepRise(List<Sample> l, int start, int i) {
+        int k = i, steps = 0, b = -1;
+        DateTime first = l[i].T;
+        while (k > start && l[k].P > l[k - 1].P) {
+            int h = HighBefore(l, k);
+            if (h < 0 || l[k].P <= h) break;
+            b = h; steps++; first = l[k].T;
+            k--;
+            while (k > start && l[k].P == l[k - 1].P && l[k].T - l[k - 1].T <= TimeSpan.FromMinutes(30)) k--;
+        }
+        return steps >= 2 && l[i].P - b >= 20 && l[i].T - first >= TimeSpan.FromMinutes(2);
+    }
+
+    // Maior nível dos 45 min antes de l[i], ou -1 se a leitura anterior tem mais de 30 min
+    static int HighBefore(List<Sample> l, int i) {
+        if (l[i].T - l[i - 1].T > TimeSpan.FromMinutes(30)) return -1;
+        int max = -1;
+        for (int j = i - 1; j >= 0 && l[i].T - l[j].T <= TimeSpan.FromMinutes(45); j--) max = Math.Max(max, l[j].P);
+        return max;
     }
 
     // Ritmo de carga (% por hora): o aprendido ou, sem ele, um padrão de mouse e teclado (cheio em ~2 h 30)
@@ -918,7 +1155,8 @@ static class History {
         return learned.TryGetValue(RateKey(id, true), out v) && v > 0 ? v : 40;
     }
 
-    class Trend { public double Rate; public double SinceCross; public int Crossings; }
+    // Rate: ritmo para a estimativa; Cross: só o das viradas (o que se aprende); Level: nível suavizado
+    class Trend { public double Rate, Cross, SinceCross, Level; public int Crossings; }
 
     // Anda pelo trecho atual de descarga (ou carga) e conta as viradas de nível. Mouse e teclado só informam
     // em degraus de 10% e às vezes oscilam entre dois degraus: o nível filtrado só anda num sentido, então
@@ -929,37 +1167,82 @@ static class History {
         if (l.Count == 0) return null;
         var last = l[l.Count - 1];
         if (last.C != chg) return null;
-        int start = l.Count - 1;
-        for (int i = l.Count - 2; i >= 0; i--) {
-            var s = l[i]; var nx = l[i + 1];
-            if (s.C != chg) break;
-            if (chg ? s.P > nx.P + 15 : s.P + 15 < nx.P) break; // salto ao contrário: carregou ou gastou longe do app
-            start = i;
+        int first = l.Count - 1;
+        while (first > 0 && l[first - 1].C == chg) first--;
+        // Salto ao contrário (carregou ou gastou longe do app) começa outro trecho. Compara com o maior (ou menor)
+        // nível da hora anterior, não com a leitura anterior: o teclado oscila 30→50→30 e isso não é recarga.
+        // O teclado não informa o cabo e recarrega em degraus de 10, que não chegam a esse salto: também é outro
+        // trecho quando sobe em degraus seguidos (StepRise) ou 30 pontos acima do menor nível firme do trecho.
+        bool coarse = !chg && StepOf(id) == 10;
+        int start = first, low = coarse ? Held(l, first) : 0;
+        for (int i = first + 1; i < l.Count; i++) {
+            int ext = l[i - 1].P;
+            for (int j = i - 1; j >= start && l[i].T - l[j].T <= TimeSpan.FromHours(1); j--)
+                ext = chg ? Math.Min(ext, l[j].P) : Math.Max(ext, l[j].P);
+            if (chg ? l[i].P + 15 < ext : l[i].P > ext + 15) { start = i; if (coarse) low = Held(l, i); continue; }
+            if (!coarse) continue;
+            if (l[i].P > l[i - 1].P && (l[i].P - low >= 30 || StepRise(l, start, i))) { start = i; low = Held(l, i); }
+            else low = Math.Min(low, Held(l, i));
         }
         var t = new Trend();
+        int n = l.Count - start;
+        var a = new double[n]; // tempo de uso acumulado em cada leitura do trecho
         int lvl = l[start].P, firstLvl = lvl;
-        double active = 0, firstCross = -1, lastCross = 0;
-        for (int i = start + 1; i < l.Count; i++) {
-            double dt = (l[i].T - l[i - 1].T).TotalHours;
-            if (dt <= 0.5) active += dt;
-            int p = l[i].P;
+        double firstCross = -1, lastCross = 0, stepRate = 0; // stepRate: ritmo do último degrau completo
+        for (int k = 1; k < n; k++) {
+            double dt = (l[start + k].T - l[start + k - 1].T).TotalHours;
+            a[k] = a[k - 1] + (dt <= 0.5 ? dt : 0);
+            int p = coarse ? Held(l, start + k) : l[start + k].P;
             if (chg ? p > lvl : p < lvl) {
-                lvl = p; lastCross = active; t.Crossings++;
-                if (firstCross < 0) { firstCross = active; firstLvl = p; }
+                if (firstCross >= 0 && a[k] - lastCross >= 0.5) stepRate = Math.Abs(p - lvl) / (a[k] - lastCross);
+                lvl = p; lastCross = a[k]; t.Crossings++;
+                if (firstCross < 0) { firstCross = a[k]; firstLvl = p; }
             }
         }
+        double active = a[n - 1];
         double gap = (DateTime.Now - last.T).TotalHours;
         if (gap > 0 && gap <= 0.5) active += gap;
         t.SinceCross = active - lastCross; // sem virada: desde o começo do trecho
         double span = lastCross - firstCross;
-        if (t.Crossings >= 2 && span >= 0.33 && Math.Abs(lvl - firstLvl) >= 3) t.Rate = Math.Abs(lvl - firstLvl) / span;
+        if (t.Crossings >= 2 && span >= 0.33 && Math.Abs(lvl - firstLvl) >= 3) t.Cross = Math.Abs(lvl - firstLvl) / span;
+        t.Rate = t.Cross;
+        t.Level = Smooth(l, start, a, n - 1);
+        // Degraus de 10%: o nível vem da tensão da pilha, que cai bem mais rápido na metade de baixo. O ritmo do
+        // trecho todo fica lento demais no fim; vale o mais rápido entre ele e o do último degrau completo, medido de
+        // virada a virada. Só descarregando: na carga o fim é que é mais lento.
+        if (coarse) t.Rate = Math.Max(t.Rate, stepRate);
         return t;
     }
 
-    // Tamanho do degrau das leituras: 10 quando o dispositivo só informa múltiplos de 10
+    // Maior nível nos 10 min seguintes a l[i]: em degraus de 10%, uma queda só conta depois de durar isso. A tensão
+    // do teclado afunda até 20 pontos por segundos (e já veio 1% por engano); contar na hora deixaria o menor nível
+    // do trecho baixo demais, e a estimativa acharia que ele está parado ali há horas.
+    static int Held(List<Sample> l, int i) {
+        int max = l[i].P;
+        for (int j = i + 1; j < l.Count && l[j].T - l[i].T <= TimeSpan.FromMinutes(10); j++) max = Math.Max(max, l[j].P);
+        if (DateTime.Now - l[i].T < TimeSpan.FromMinutes(10)) // ainda não durou: vale o nível de antes
+            for (int j = i - 1; j >= 0 && l[i].T - l[j].T <= TimeSpan.FromMinutes(10); j--) max = Math.Max(max, l[j].P);
+        return max;
+    }
+
+    // Nível médio da meia hora de uso até a leitura k, pesado pelo tempo que cada leitura valeu: tira o vaivém
+    // entre dois degraus (30→40→30 vira ~33%)
+    static double Smooth(List<Sample> l, int start, double[] a, int k) {
+        double sum = 0, w = 0;
+        for (int j = k; j >= 0 && a[k] - a[j] <= 0.5; j--) {
+            double d = j < k ? a[j + 1] - a[j] : 1.0 / 60;
+            sum += l[start + j].P * d; w += d;
+        }
+        return sum / w;
+    }
+
+    // Tamanho do degrau das leituras: 10 quando o dispositivo só informa múltiplos de 10. Uma leitura perdida fora
+    // disso (o teclado já informou 1% por engano) não muda o degrau; é preciso passar de 1 em cada 10.
     public static int StepOf(string id) {
-        foreach (var s in Get(id)) if (s.P % 10 != 0) return 1;
-        return 10;
+        var l = Get(id);
+        int odd = 0;
+        foreach (var s in l) if (s.P % 10 != 0) odd++;
+        return odd * 10 > l.Count ? 1 : 10;
     }
 
     // Tempo até acabar (descarregando) ou até encher (carregando). Usa o ritmo medido agora ou, sem ele,
@@ -970,16 +1253,21 @@ static class History {
         if (id.StartsWith(XInputReader.Prefix)) return null; // só 4 faixas: não dá para medir ritmo
         bool chg = r.Charge == Charge.Charging;
         if (chg ? r.Percent >= 100 : r.Percent <= 0) return null;
+        if (r.Inferida) return null; // nível inflado pela tensão do cabo: não dá para dizer quando enche
         if (r.Est) return "cheio em ≈ " + Fmt((100 - r.Percent) / ChargeRate(id));
         var t = Analyze(id, chg);
+        int step = StepOf(id);
         double togo = chg ? 100 - r.Percent : r.Percent;
+        // Em degraus de 10%, o nível suavizado diz melhor onde está entre dois degraus (o 30% pode ser 25 ou 35)
+        if (!chg && step == 10 && t != null && t.Level > 0) togo = Math.Min(togo + 5, Math.Max(togo - 5, t.Level));
         double rate = 0;
         if (t != null && t.Rate > 0) rate = t.Rate;
         else learned.TryGetValue(RateKey(id, chg), out rate);
-        double bound = t != null && t.SinceCross >= 0.5 ? togo * t.SinceCross / StepOf(id) : 0;
+        double bound = t != null && t.SinceCross >= 0.5 ? togo * t.SinceCross / step : 0;
+        bool coarse = step == 10; // degrau grande: estimativa de meia em meia hora, sem fingir precisão
         if (rate > 0 && togo / rate >= bound) {
             double left = togo / rate;
-            return chg ? "cheio em ≈ " + Fmt(left) : "≈ " + Fmt(left) + " restantes";
+            return chg ? "cheio em ≈ " + Fmt(left, coarse) : "≈ " + Fmt(left, coarse) + " restantes";
         }
         if (bound <= 0) return null;
         if (bound >= 10) bound = Math.Floor(bound); // é um mínimo: não arredonda para cima
@@ -992,10 +1280,16 @@ static class History {
         return est.Replace(" restantes", "").Replace("mais de ", "+").Replace("cheio em ", "cheio ");
     }
 
-    public static string Fmt(double h) {
-        if (h < 1) { int m = Math.Max(5, (int)Math.Round(h * 60 / 5) * 5); return m >= 60 ? "1 h" : m + " min"; }
+    public static string Fmt(double h) { return Fmt(h, false); }
+
+    // coarse: de 1 h a 10 h arredonda para 30 min e abaixo de 1 h para 15 min
+    public static string Fmt(double h, bool coarse) {
+        if (h < 1) {
+            int q = coarse ? 15 : 5;
+            int m = Math.Max(q, (int)Math.Round(h * 60 / q) * q); return m >= 60 ? "1 h" : m + " min";
+        }
         if (h < 10) {
-            int tm = (int)Math.Round(h * 6) * 10; // arredonda para 10 min
+            int tm = coarse ? (int)Math.Round(h * 2) * 30 : (int)Math.Round(h * 6) * 10; // arredonda para 30 ou 10 min
             int hh = tm / 60, mm = tm % 60;
             return mm == 0 ? hh + " h" : hh + " h " + mm.ToString("00");
         }
@@ -1331,6 +1625,7 @@ class Flyout : Form {
         string t;
         if (Tags.TryGetValue(id, out t)) return t;
         if (id.StartsWith(XInputReader.Prefix)) return "jogo";
+        if (id.StartsWith(AirPodsReader.Prefix)) return "áudio";
         if (id.StartsWith(HidBatteryReader.Prefix)) return "usb";
         return id.StartsWith(BleReader.Prefix) ? "bluetooth" : null;
     }
@@ -1352,6 +1647,7 @@ class Flyout : Form {
             var pts = new List<PointF>();
             History.Sample prev = null;
             foreach (var s in l) {
+                if (now - s.T > TimeSpan.FromHours(25)) continue; // o gráfico mostra 24 h; o histórico guarda mais
                 if (prev != null && s.T - prev.T > Gap) { Seg(g, pts, box, pen, fill); pts.Clear(); prev = null; }
                 float x = SX(box, now, s.T);
                 if (prev != null) pts.Add(new PointF(x, SY(box, prev.P)));
@@ -1943,6 +2239,62 @@ class MsgWindow : NativeWindow {
     }
 }
 
+// ---------------------------------------------------------------- Vigia do cabo
+// Decide quem consultar a cada meio segundo, para o "carregando" aparecer e sumir assim que o cabo entra ou sai,
+// sem esperar a leitura completa (30 s por padrão). Só a thread da tela usa esta classe.
+class CableWatch {
+    class State { public DateTime Checked; public int Fails; }
+    readonly Dictionary<string, State> states = new Dictionary<string, State>();
+    DateTime boost; // até quando olhar todos, porque o Windows avisou que algo foi ligado ou desligado
+
+    State Of(string id) { State st; if (!states.TryGetValue(id, out st)) states[id] = st = new State(); return st; }
+
+    public void Boost(DateTime now) { boost = now.AddSeconds(10); foreach (var st in states.Values) st.Fails = 0; }
+
+    // Respondendo: sempre. Dormindo, desligado ou PC parado há 2 min: a cada 5 s, porque a espera é longa e para
+    // deixar o dispositivo descansar. Sem receptor: só quando o Windows avisar de uma conexão.
+    public bool Due(string id, Reading last, DateTime now, bool idle) {
+        if (last == null) return false; // a primeira leitura completa ainda não chegou
+        var st = Of(id);
+        bool hot = now < boost;
+        if (!last.Present && !hot) return false;
+        bool slow = !hot && (idle || !last.Ok) || st.Fails >= 3;
+        double since = (now - st.Checked).TotalSeconds;
+        if (slow && since >= 0 && since < 5) return false;
+        st.Checked = now;
+        return true;
+    }
+
+    // O cabo mudou? Uma leitura que falhou não diz nada: quem decide é a leitura completa.
+    public bool Changed(string id, Reading last, Reading r) {
+        var st = Of(id);
+        if (!r.Ok) { st.Fails++; return false; }
+        st.Fails = 0;
+        return Differs(last, r);
+    }
+
+    public static bool Differs(Reading last, Reading r) {
+        return r.Ok && r.Charge != Charge.Unknown && (last == null || !last.Ok || last.Charge != r.Charge);
+    }
+
+    // Lê e, se o cabo mudou, lê outra vez na hora: só vale se as duas concordam
+    public static Reading Check(DeviceReader rd, Reading last) {
+        try {
+            var r = rd.Read();
+            if (!Differs(last, r)) return r;
+            var again = rd.Read();
+            return again.Ok && again.Charge == r.Charge ? again : new Reading { Present = r.Present };
+        } catch (Exception ex) { return new Reading { Status = "Erro: " + ex.Message }; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public int Size; public uint Time; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO i);
+    public static bool Idle() {
+        var i = new LASTINPUTINFO(); i.Size = Marshal.SizeOf(i);
+        return GetLastInputInfo(ref i) && unchecked((uint)Environment.TickCount - i.Time) > 120000;
+    }
+}
+
 // ---------------------------------------------------------------- Aplicativo
 class TrayApp : ApplicationContext {
     readonly List<DeviceReader> readers = new List<DeviceReader> { new CorsairReader(), new CompxMouseReader(), new KeyboardReader(), new DualShockReader() };
@@ -1955,6 +2307,8 @@ class TrayApp : ApplicationContext {
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer pinTimer = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer devTimer = new System.Windows.Forms.Timer { Interval = 1500 }; // espera o dispositivo terminar de conectar
+    readonly System.Windows.Forms.Timer cableTimer = new System.Windows.Forms.Timer { Interval = 500 };
+    readonly CableWatch cables = new CableWatch();
     readonly System.Windows.Forms.Timer resumeTimer = new System.Windows.Forms.Timer { Interval = 5000 }; // ao acordar: espera USB e Bluetooth voltarem
     readonly Flyout fly = new Flyout();
     readonly ContextMenuStrip menu;
@@ -1965,7 +2319,7 @@ class TrayApp : ApplicationContext {
     static readonly int[] Starts = { 30, 20, 15, 10, 0 };  // opções "avisar a partir de" (0 = nunca)
     static readonly int[] Intervals = { 10, 30, 60, 120, 300 };
     const string CompactKey = "*compact";
-    bool busy, again;
+    bool busy, again, checking;
     int shownCount = -1;
 
     public TrayApp() {
@@ -1985,16 +2339,19 @@ class TrayApp : ApplicationContext {
         UpdateTray();
 
         msg = new MsgWindow();
-        msg.DeviceChanged += delegate { devTimer.Stop(); devTimer.Start(); };
+        msg.DeviceChanged += delegate { devTimer.Stop(); devTimer.Start(); cables.Boost(DateTime.Now); CheckCables(); };
         msg.HotKey += TogglePanel;
         if (settings.Hotkey && !msg.SetHotkey(true)) Voice.Log("atalho Ctrl+Alt+B já está em uso por outro programa");
         devTimer.Tick += delegate { devTimer.Stop(); RefreshNow(); };
         resumeTimer.Tick += delegate { resumeTimer.Stop(); timer.Stop(); timer.Start(); RefreshNow(); };
         SystemEvents.PowerModeChanged += OnPowerMode;
+        AirPods.Changed += OnAirPods;
 
         timer.Interval = settings.Interval * 1000;
         timer.Tick += delegate { RefreshNow(); };
         timer.Start();
+        cableTimer.Tick += delegate { CheckCables(); };
+        cableTimer.Start();
         // reforça o "sempre na frente" do painel fixado a cada 2 s
         pinTimer.Interval = 2000;
         pinTimer.Tick += delegate { if (fly.Pinned) fly.KeepOnTop(); };
@@ -2008,6 +2365,9 @@ class TrayApp : ApplicationContext {
         if (e.Mode != PowerModes.Resume) return;
         try { fly.BeginInvoke((MethodInvoker)delegate { resumeTimer.Stop(); resumeTimer.Start(); }); } catch { }
     }
+
+    // os AirPods informaram a bateria, ou ela mudou: mostra logo, sem esperar o intervalo
+    void OnAirPods() { try { fly.BeginInvoke((MethodInvoker)RefreshNow); } catch { } }
 
     void OnClick(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) TogglePanel(); }
     void TogglePanel() { if (fly.Visible) fly.Hide(); else fly.ShowNear(); }
@@ -2251,12 +2611,45 @@ class TrayApp : ApplicationContext {
                     try { var hr = rd as HidBatteryReader; res[rd.Id] = hr != null ? hr.From(caps) : rd.Read(); }
                     catch (Exception ex) { res[rd.Id] = new Reading { Status = "Erro: " + ex.Message }; }
                 }
+                // ainda com o hidLock: as leituras chegam à tela na ordem em que foram feitas (ver CheckCables)
+                try { fly.BeginInvoke((MethodInvoker)delegate { Apply(res, found, fresh); }); } catch { }
             }
-            try { fly.BeginInvoke((MethodInvoker)delegate { Apply(res, found, fresh); }); } catch { }
         });
     }
 
-    // Controles XInput e aparelhos USB com o padrão HID de bateria que ainda não têm leitor
+    // Consulta rápida do cabo (mouse, headset e controle), fora da leitura completa. Cada um aparece assim que responde.
+    void CheckCables() {
+        if (checking || busy) return; // a leitura completa já está olhando todos
+        var now = DateTime.Now; bool idle = CableWatch.Idle();
+        var due = new List<KeyValuePair<DeviceReader, Reading>>();
+        foreach (var rd in readers) {
+            Reading r; last.TryGetValue(rd.Id, out r);
+            if (rd.HasCable && cables.Due(rd.Id, r, now, idle)) due.Add(new KeyValuePair<DeviceReader, Reading>(rd, r));
+        }
+        if (due.Count == 0) return;
+        checking = true;
+        ThreadPool.QueueUserWorkItem(delegate {
+            foreach (var kv in due) {
+                var rd = kv.Key;
+                lock (hidLock) {
+                    var r = CableWatch.Check(rd, kv.Value);
+                    try { fly.BeginInvoke((MethodInvoker)delegate { OnCable(rd, r); }); } catch { }
+                }
+            }
+            try { fly.BeginInvoke((MethodInvoker)delegate { checking = false; }); } catch { }
+        });
+    }
+
+    void OnCable(DeviceReader rd, Reading r) {
+        Reading old; last.TryGetValue(rd.Id, out old);
+        if (!cables.Changed(rd.Id, old, r)) return;
+        Show(rd, r);
+        UpdateTray();
+        Alerts(rd, r);
+        Repaint();
+    }
+
+    // Controles XInput, AirPods e aparelhos USB com o padrão HID de bateria que ainda não têm leitor
     public static List<DeviceReader> Discover(List<DeviceReader> known, List<BleBattery.Info> ble, List<Hid.BatCap> caps) {
         var ids = new HashSet<string>(); foreach (var rd in known) ids.Add(rd.Id);
         var fresh = new List<DeviceReader>();
@@ -2272,6 +2665,8 @@ class TrayApp : ApplicationContext {
             var h = new HidBatteryReader(c);
             if (!ids.Contains(h.Id)) fresh.Add(h);
         }
+        foreach (var d in AirPods.Scan())
+            if (d.Connected && !ids.Contains(AirPodsReader.Prefix + d.Id)) fresh.Add(new AirPodsReader(d));
         return fresh;
     }
 
@@ -2298,19 +2693,7 @@ class TrayApp : ApplicationContext {
         if (added) SortReaders();
         foreach (var rd in readers) {
             Reading r;
-            if (!res.TryGetValue(rd.Id, out r)) continue;
-            if (rd is KeyboardReader && r.Ok && r.Charge == Charge.Unknown
-                && DateTime.Now - History.LastNewHigh(rd.Id, r.Percent) < TimeSpan.FromMinutes(60)) {
-                // no cabo o teclado já informa 100% antes de encher (a tensão de carga infla o nível):
-                // fica "carregando", sem aviso de carga completa
-                r.Charge = Charge.Charging;
-                r.Inferida = true;
-                r.Status = "Carregando (o nível subiu" + (r.Percent >= 100 ? "; no cabo o teclado marca 100% antes de encher" : "") + ") · " + r.Status;
-            }
-            History.Add(rd.Id, r); // o histórico e os avisos usam sempre o valor lido
-            var shown = Progress(rd.Id, r);
-            last[rd.Id] = shown;
-            Draw(rd.Id, EnsureIcon(rd), shown, Tip(rd, shown));
+            if (res.TryGetValue(rd.Id, out r)) Show(rd, r);
         }
         if (added) foreach (var ni in icons.Values) ni.Visible = false; // reaparecem na ordem certa
         UpdateTray();
@@ -2318,27 +2701,41 @@ class TrayApp : ApplicationContext {
             Reading r;
             if (res.TryGetValue(rd.Id, out r) && r.Ok) Alerts(rd, r);
         }
+        Repaint();
+        if (again) RefreshNow();
+    }
+
+    void Show(DeviceReader rd, Reading r) {
+        History.Add(rd.Id, r); // a leitura crua; a carga deduzida do teclado vem depois e não vira ritmo aprendido
+        if (rd is KeyboardReader) KeyboardReader.Steady(r);
+        var shown = Progress(rd.Id, r);
+        last[rd.Id] = shown;
+        Draw(rd.Id, EnsureIcon(rd), shown, Tip(rd, shown));
+    }
+
+    void Repaint() {
         int count = fly.Visibles().Count;
         if (count != shownCount) { shownCount = count; fly.Relayout(); }
         else if (fly.Visible) fly.Invalidate();
-        if (again) RefreshNow();
     }
 
     // Mouse e teclado (degraus de 10%) podem não atualizar o nível enquanto carregam: o mouse Redragon fica
     // no valor de quando o cabo entrou até ser reconectado. Enquanto o nível lido não sobe, a porcentagem
     // mostrada anda pelo ritmo de carga (aprendido ou padrão), marcada como estimada e sem passar de 99%.
     // Quando o dispositivo informa um nível maior, volta a valer o lido; nunca anda para trás.
-    class ChargeRun { public int Top, Shown; public DateTime TopAt; }
+    class ChargeRun { public int Top, Shown; public DateTime TopAt, Seen; }
     readonly Dictionary<string, ChargeRun> runs = new Dictionary<string, ChargeRun>();
 
     Reading Progress(string id, Reading r) {
         if (r == null || !r.Ok) return r;
-        if (r.Charge != Charge.Charging || r.Percent >= 100 || History.StepOf(id) != 10) { runs.Remove(id); return r; }
+        if (r.Charge != Charge.Charging || r.Inferida || r.Percent >= 100 || History.StepOf(id) != 10) { runs.Remove(id); return r; }
         ChargeRun run;
-        if (!runs.TryGetValue(id, out run)) {
-            runs[id] = new ChargeRun { Top = r.Percent, Shown = r.Percent, TopAt = DateTime.Now };
+        // mais de 10 min sem leitura (desligado ou PC dormindo): não dá para dizer que ficou carregando, começa de novo
+        if (!runs.TryGetValue(id, out run) || DateTime.Now - run.Seen > TimeSpan.FromMinutes(Math.Max(10, settings.Interval / 20.0))) {
+            runs[id] = new ChargeRun { Top = r.Percent, Shown = r.Percent, TopAt = DateTime.Now, Seen = DateTime.Now };
             return r;
         }
+        run.Seen = DateTime.Now;
         if (r.Percent > run.Top) { run.Top = Math.Max(r.Percent, run.Shown); run.TopAt = DateTime.Now; }
         int p = (int)Math.Min(99, Math.Floor(run.Top + History.ChargeRate(id) * (DateTime.Now - run.TopAt).TotalHours));
         p = Math.Max(p, run.Shown);
@@ -2391,7 +2788,8 @@ class TrayApp : ApplicationContext {
 
     protected override void ExitThreadCore() {
         SystemEvents.PowerModeChanged -= OnPowerMode;
-        timer.Stop(); pinTimer.Stop(); devTimer.Stop(); resumeTimer.Stop();
+        AirPods.Changed -= OnAirPods; AirPods.Stop();
+        timer.Stop(); pinTimer.Stop(); devTimer.Stop(); resumeTimer.Stop(); cableTimer.Stop();
         msg.Close();
         foreach (var ni in icons.Values) { ni.Visible = false; ni.Dispose(); }
         compact.Visible = false; compact.Dispose();
@@ -2420,15 +2818,20 @@ static class Program {
                                   ", " + (c.Type == 2 ? "feature" : "input") + " " + c.ReportId + ", faixa " + c.LogMin + "-" + c.LogMax + ")");
             var todos = new List<DeviceReader>(fixos);
             todos.AddRange(TrayApp.Discover(fixos, ble, caps));
+            // os AirPods se anunciam a cada poucos segundos: espera o primeiro anúncio
+            foreach (var d in AirPods.Scan())
+                for (int k = 0; d.Connected && k < 50 && AirPods.Get(d.Model) == null && AirPods.Error == null; k++) Thread.Sleep(200);
             foreach (var rd in todos) {
                 Reading r;
                 try { var hr = rd as HidBatteryReader; r = hr != null ? hr.From(caps) : rd.Read(); } catch (Exception ex) { r = new Reading { Status = "Erro: " + ex.Message }; }
+                if (rd is KeyboardReader) KeyboardReader.Steady(r);
                 string est = History.Estimate(rd.Id, r);
                 Console.WriteLine(rd.Name + ": " + (r.Ok ? r.Percent + "% (" + r.Charge + ") " : "") + r.Status + (est != null ? " | " + est : ""));
             }
             foreach (var b in ble)
                 if (b.Percent >= 0 && !BleReader.Excluded(b.Name))
                     Console.WriteLine("Bluetooth" + b.Name + ": " + b.Percent + "% (" + (b.Connected ? "conectado" : "desconectado") + ")");
+            AirPods.Stop();
             return;
         }
         if (args.Length > 1 && args[0] == "--snap") {

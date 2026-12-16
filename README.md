@@ -12,10 +12,16 @@ Código aberto (licença MIT): um arquivo C# só, sem dependências, sem interne
 | Mouse Redragon Storm Pro M808-KS | Compx `25A7:FA07` | Feature `0x08` `08 04 00… 49` → resposta Input `0x09`, byte 6 = nível 0–10 (×10%), byte 7 = cabo |
 | Teclado Redragon K618 | Bluetooth LE "BT5.0 KB" (modo BT1) | Lê a porcentagem que o próprio Windows guarda (propriedade `{104EA319-…},2` do dispositivo `BTHLE`) |
 | Controle PS4 DualShock 4 | Bluetooth ou cabo (`054C:05C4` / `054C:09CC`) | Só escuta o relatório que o controle já manda: Bluetooth `0x11` byte 32, cabo `0x01` byte 30 (nível em 4 bits, bit `0x10` = cabo) |
+| AirPods e fones Beats com chip da Apple | Bluetooth | Escuta o anúncio Bluetooth LE que o próprio fone transmite (fabricante `0x004C`, tipo `0x07`): nível dos dois fones e do estojo, em passos de 10%. Testado com AirPods 3 (`004C:2013`) |
 | Outros dispositivos Bluetooth LE | Qualquer um pareado que informe bateria (fone, mouse, caneta…) | Igual ao teclado: a porcentagem que o Windows já guarda. Aparecem sozinhos na primeira leitura em que informam bateria |
+
+### Cabo ligado ou retirado: aparece em cerca de 1 segundo
+Mouse, headset e controle de PS4 informam se estão no cabo. Além da leitura completa (a cada 30 segundos, por padrão), o BatteryTray consulta só esses três a cada meio segundo. Uma mudança só aparece se duas leituras seguidas concordarem. Com o dispositivo dormindo, ou com o PC sem uso há 2 minutos, a consulta passa a ser a cada 5 segundos, para ele poder descansar. O teclado não informa o cabo (veja abaixo), e os AirPods avisam sozinhos.
 
 ### Teclado K618: só no modo BT1
 A bateria só aparece com o teclado no modo **BT1 (FN+1)**. Nesse modo ele é Bluetooth LE e informa a bateria pelo serviço padrão (GATT `0x180F`). O Windows lê esse valor sozinho, e é o mesmo número que aparece em Configurações > Bluetooth. O BatteryTray só consulta esse valor e não envia nada ao teclado.
+
+O nível vem da tensão da bateria e oscila: cai com o teclado em uso e se recupera quando ele descansa (perto do fim, já foi de 20% para 40% em 30 segundos). Por isso o painel e os avisos usam a **menor leitura das últimas 12 horas, desde a última recarga**, que pode ficar abaixo do número do Windows. Uma subida de 30 pontos ou mais conta como recarga e vale na hora. Subidas menores, em degraus seguidos, também contam. O Windows não informa o cabo do teclado pelo Bluetooth, então "carregando" é deduzido dessa subida: aparece no primeiro ou segundo degrau, não no instante em que você liga o cabo, e some depois de 15 minutos sem subir.
 
 Nos outros modos a bateria não chega ao PC:
 - **BT3**: Bluetooth clássico ("BT3.0 Keyboard"), sem bateria.
@@ -43,6 +49,13 @@ Se você descobrir o comando, abra uma *issue* ou um *pull request*.
 
 ### Controle PS4: precisa do relatório completo
 Pelo Bluetooth, o controle começa mandando um relatório curto (`0x01`), sem a bateria. O relatório completo (`0x11`) só aparece depois que algum programa o pede, como Steam, DS4Windows ou um jogo. O BatteryTray não faz esse pedido: trocar o formato pode atrapalhar jogos que esperam o relatório curto. Se o painel mostrar "Conectado, sem dado de bateria", abra o Steam ou o DS4Windows uma vez com o controle ligado.
+
+### AirPods: como a bateria aparece
+O Windows não recebe a bateria dos AirPods, por isso ela não aparece nem em Configurações > Bluetooth. O próprio fone, porém, anuncia o nível por Bluetooth LE a cada poucos segundos, e o BatteryTray escuta esses anúncios.
+- Só escuta enquanto os AirPods estão **conectados a este PC**, e não envia nada a eles.
+- A porcentagem é a do fone com menos bateria entre os que estão em uso. O nível de cada um aparece ao lado.
+- O **estojo** só informa o nível com um fone dentro ou com a tampa aberta. Depois disso, o painel mostra o último nível visto, com o horário.
+- O anúncio diz o modelo, mas não de quem é o fone. Se alguém ao lado usar AirPods do mesmo modelo, o BatteryTray fica com o sinal mais forte, e a leitura pode se confundir.
 
 ## Baixar
 O `BatteryTray.exe` pronto fica na página de [Releases](../../releases). Ele é compilado pelo GitHub Actions a partir do código daquela versão, e o SHA256 vem junto, no arquivo `BatteryTray.exe.sha256`.
@@ -92,7 +105,7 @@ O script gera o `BatteryTray.exe` e imprime o SHA256 dele, para você conferir c
 - `BatteryTray.exe --test` imprime as leituras no console (cmd ou PowerShell) de onde foi chamado.
 - `BatteryTray.exe --test-voice` fala a sequência de avisos (20, 15, 10 e 5%) para você conferir a voz.
 - `BatteryTray.exe --snap <pasta>` salva um PNG do painel em cada tema, com dados de exemplo.
-- O histórico das últimas 48 h fica em `%APPDATA%\BatteryTray\historico.txt`.
+- O histórico dos últimos 14 dias fica em `%APPDATA%\BatteryTray\historico.txt`.
 - Cada aviso fica registrado em `%APPDATA%\BatteryTray\avisos-log.txt`: a faixa, a leitura e se o áudio tocou.
 - A configuração fica em `%APPDATA%\BatteryTray\config.txt`.
 
@@ -111,6 +124,7 @@ O script só grava os áudios que ainda não existem. Para outra voz, use `-Voz 
 ## O que o programa faz no seu PC
 - Abre os receptores HID listados acima e manda os comandos de leitura de bateria. Nenhum comando grava nada no dispositivo.
 - Para o teclado, só consulta a propriedade de bateria que o Windows já mantém para o dispositivo Bluetooth.
+- Com AirPods conectados, escuta os anúncios Bluetooth LE por perto e usa só os do modelo conectado. Não envia nada e não grava os anúncios.
 - Grava `%APPDATA%\BatteryTray\config.txt`, o `historico.txt`, o `avisos-log.txt` e, só com a escuta passiva ligada, o `teclado-log.txt`.
 - Grava `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BatteryTray`, mas só quando você marca "Iniciar com o Windows". Desmarcar apaga.
 - Não acessa a internet. Só o `gerar-vozes.ps1`, que você roda à parte, usa a internet para gravar os áudios.
@@ -127,6 +141,7 @@ Nada disso é malicioso, e o código está todo aqui para conferir. Se preferir,
 
 ## Limitações
 - O mouse informa a bateria em passos de 10%.
+- Os AirPods também informam em passos de 10%, e precisam do Windows 10 ou 11.
 - O controle PS4 informa a bateria em 8 passos (12,5%) fora do cabo e em passos de 10% carregando.
 - Mouse dormindo ou headset desligado aparece como "—", com o motivo, em vez de 0%.
 - Se as leituras falharem, feche o iCUE ou o software da Redragon: eles usam o mesmo canal.
